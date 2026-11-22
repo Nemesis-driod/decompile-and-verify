@@ -40,8 +40,26 @@ def scrub(text):
     return text
 
 
+MD_ESCAPE = re.compile(r"([\\`*_\[\]<>|!#~&])")
+MIN_SAMPLE = 3                                    # attempted functions needed before a recovery rate counts as evidence
+
+
+def md(text):
+    """Text that came from outside this tool (binary strings, names, notes, arguments) made safe for Markdown prose or a table
+    cell: every character that could start emphasis, a link, an image, HTML, an entity or a table break is backslash-escaped."""
+    return MD_ESCAPE.sub(r"\\\1", " ".join(scrub(str(text)).split()))
+
+
+def code(text):
+    """A Markdown code span that cannot be closed from inside: its fence is longer than any run of backticks in the text."""
+    value = " ".join(scrub(str(text)).split())
+    fence = "`" * (max((len(run) for run in re.findall(r"`+", value)), default=0) + 1)
+    pad = " " if value.startswith("`") or value.endswith("`") else ""
+    return f"{fence}{pad}{value}{pad}{fence}"
+
+
 def cell(text):
-    return scrub(str(text)).replace("|", "\\|").replace("\n", " ").strip()
+    return md(text)
 
 
 def table(headers, rows):
@@ -104,11 +122,20 @@ def build_findings(tri, exp):
 
 
 def masvs_line(exp):
-    comp = exp["components"]
+    comp, rec = exp["components"], exp.get("recovery") or {}
     if "R" in comp:
-        r = comp["R"]
-        status = "not met within this budget" if r >= 0.75 else "partly met" if r >= 0.25 else "met within this budget"
-        return f"{status} (indicative: agent recovery rate {r:.0%})"
+        r, attempted, recovered = comp["R"], rec.get("attempted", 0), rec.get("recovered", 0)
+        basis = f"{recovered} of {attempted} attempted function(s) recovered, {r:.0%}"
+        if r >= 0.75:
+            status = "not met within this budget"
+        elif r >= 0.25:
+            status = "partly met"
+        elif attempted >= MIN_SAMPLE:
+            status = "met within this budget"
+        else:                                  # one failed attempt cannot show that the budget held
+            return f"inconclusive ({basis}; fewer than {MIN_SAMPLE} attempted functions is too few to call the control met)"
+        weak = f"; only {attempted} attempted, so weak evidence" if attempted < MIN_SAMPLE else ""
+        return f"{status} (indicative: {basis}{weak})"
     return f"not assessed (no recovery pass); surface only: S {comp.get('S', 0):.2f}, L {comp.get('L', 0):.2f}" if "L" in comp \
         else f"not assessed (no recovery pass); surface only: S {comp.get('S', 0):.2f}"
 
@@ -136,11 +163,15 @@ def main():
     f = tri.get("findings", {})
 
     L = ["# Decompile exposure report", "",
-         f"**Client / owner:** {cell(args.client)}  **Requested by:** {cell(args.requested_by)}  **Date:** {args.date}",
-         f"**Build:** `{tri.get('file')}` (sha256 `{tri.get('sha256')}`, {tri.get('size_bytes'):,} bytes)  **Tester:** {cell(args.tester)}",
+         f"**Client / owner:** {md(args.client)}  **Requested by:** {md(args.requested_by)}  **Date:** {md(args.date)}",
+         f"**Build:** {code(tri.get('file'))} (sha256 {code(tri.get('sha256'))}, {tri.get('size_bytes'):,} bytes)  **Tester:** {md(args.tester)}",
          f"**Tool versions and notes:** {cell(args.versions)}", "", "## Summary", ""]
     parts = ", ".join(f"{k} {comp[k]:.2f}" for k in ("S", "L", "X", "R") if k in comp)
-    L.append(f"Recoverability Index: **{exp['ri']:.0f}/100 ({exp['band']})** (v0, uncalibrated), from {parts}.")
+    L.append(f"Recoverability Index: **{exp['ri']:.0f}/100 ({md(exp['band'])})** (v0, uncalibrated), from {parts}.")
+    if exp.get("partial"):
+        L.append("**Not meaningful:** only embedded secrets were measured. Add a function inventory (S, L) and a recovery pass (R) before quoting this number.")
+    if rec.get("low_sample"):
+        L.append(f"**Low sample:** the recovery rate rests on only {rec.get('attempted')} attempted function(s); at least {MIN_SAMPLE} are needed for it to mean much.")
     if rec:
         cost = f"{rec['attempts_total']} attempts for {rec['recovered']} recovered function(s)"
         if rec.get("attempts_per_recovered"):
@@ -165,34 +196,36 @@ def main():
                  "test the unpacked or in-memory image before drawing conclusions.")
     findings = build_findings(tri, exp)
     L += ["", "Key findings, in order of effect:" if findings else "No findings were triggered by the measured data.", ""]
-    L += [f"{i}. {text}" for i, (_, text, _, _, _) in enumerate(findings, 1)]
+    L += [f"{i}. {md(text)}" for i, (_, text, _, _, _) in enumerate(findings, 1)]
 
     L += ["", "## Scope and settings", ""]
     if args.engagement:
         try:
             with open(args.engagement, encoding="utf-8") as fh:
-                L += ["```text", scrub(fh.read().rstrip()), "```"]
+                sheet = scrub(fh.read().rstrip())
+                fence = "`" * max(3, max((len(run) for run in re.findall(r"`+", sheet)), default=0) + 1)
+                L += [fence + "text", sheet, fence]
         except OSError as e:
             fail(f"cannot read engagement sheet ({args.engagement}): {e}")
     else:
         L.append("No engagement sheet was supplied. State the scope, crown jewels and budget here.")
 
     L += ["", "## Surface findings", "",
-          f"- Format: {tri.get('format')} {tri.get('bits', '')}{'-bit' if tri.get('bits') else ''} {tri.get('arch', '')}".rstrip(),
+          "- Format: " + md(f"{tri.get('format')} {tri.get('bits', '')}{'-bit' if tri.get('bits') else ''} {tri.get('arch', '')}".rstrip()),
           f"- Symbols: {'stripped' if tri.get('stripped') else 'present' if tri.get('stripped') is False else 'n/a'}; "
           f"debug info: {'yes' if tri.get('has_debug_info') else 'no'}",
-          f"- Protection hints: {', '.join(tri.get('protection_hints') or []) or 'none found'}",
+          f"- Protection hints: {md(', '.join(tri.get('protection_hints') or []) or 'none found')}",
           f"- Entropy: {tri.get('entropy_overall')}/8 overall, {tri.get('high_entropy_block_ratio', 0):.0%} of 4 KB blocks above 7.5"]
     if tri.get("scan_truncated"):
         L.append(f"- **Scan limit:** only the first {tri.get('scanned_bytes', 0) / (1 << 20):.0f} MiB of {tri.get('size_bytes', 0) / (1 << 20):.1f} MiB were scanned. "
                  "Strings, entropy and secret patterns cover only that part; findings beyond it were not examined.")
     if tri.get("malformed"):
-        L.append(f"- **Malformed header:** {tri.get('malformed_reason')}. The format was not identified; only strings and entropy are reliable.")
+        L.append(f"- **Malformed header:** {md(tri.get('malformed_reason'))}. The format was not identified; only strings and entropy are reliable.")
     for label, items in (("URLs", f.get("urls", [])), ("IPs", f.get("ips", [])), ("Build paths", f.get("build_paths", []))):
         if items:
-            L.append(f"- {label}: " + "; ".join(f"`{cell(i)}`" for i in items[:10]))
+            L.append(f"- {label}: " + "; ".join(code(i) for i in items[:10]))
     if f.get("secret_like"):
-        L.append("- Secret-like strings (values redacted): " + "; ".join(f"{cell(s['redacted'])} [{s['type']}]" for s in f["secret_like"][:10]))
+        L.append("- Secret-like strings (values redacted): " + "; ".join(f"{code(s['redacted'])} ({md(s['type'])})" for s in f["secret_like"][:10]))
 
     L += ["", "## Recovery results", ""]
     if ledger:
@@ -214,7 +247,7 @@ def main():
                          f"{secs / 60:.1f}" if secs else "n/a", r.get("status"), ", ".join(pinned) or "none", r.get("notes") or ""])
         L += table(["Function", "Address", "Oracle", "Attempts", "Minutes", "Status", "Pinned to", "What the recovered code does"], rows)
         open_rows = [r for r in ledger if r.get("status") in ("skipped", "unverified")]
-        L += ["", "Not recovered, or recovered without a check: " + (", ".join(f"{r['name']} ({r['status']})" for r in open_rows) or "none") + "."]
+        L += ["", "Not recovered, or recovered without a check: " + md(", ".join(f"{r['name']} ({r['status']})" for r in open_rows) or "none") + "."]
     else:
         L.append("No recovery pass was run. Run the decompile-and-verify loop on the crown jewels and re-render this report.")
 
@@ -233,7 +266,7 @@ def main():
           "Static recoverability only. RI is a v0, uncalibrated index; cost to recover is the measurement. Agent runs vary from run to run; "
           "report the median and spread when you repeat them." + managed_note, "",
           "## Reproduction", "",
-          f"Generated by `render_report.py` from `{args.triage}`, `{args.exposure}`" + (f", `{args.ledger}`" if args.ledger else "") + ". "
+          f"Generated by `render_report.py` from {code(args.triage)}, {code(args.exposure)}" + (f", {code(args.ledger)}" if args.ledger else "") + ". "
           "Re-run the same commands, tool versions and engagement sheet to reproduce.", ""]
 
     with open(args.out, "w", encoding="utf-8") as out:

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.4
+
+Fixed. A fourth review (items 16 to 25 of its list) covered the assessment skill and the docs. Each item was reproduced before it was fixed.
+- `score_exposure.py`: an inventory-only export (`ghidra_export.py --no-decompile`) was scored as if legibility had been measured at zero. The same stripped binary went from RI 60 to RI 27 with no warning. Legibility is now left out when decompilation was not run, and the output says why.
+- `score_exposure.py`: with no function inventory, symbol exposure was zero-filled and counted, so an unstripped binary scored from triage alone got `S 0.00`. It is now left out. If only embedded secrets were measured, the console line, the JSON (`partial`) and the report say that the index is not meaningful.
+- `render_report.py`: untrusted strings (file name, client, tester, URLs, build paths, secret types, ledger notes, the engagement sheet) could inject Markdown into the client report: a hostile string closed its code span and produced a live link or raw HTML. Every untrusted string is now escaped or placed in a code span whose fence is longer than any run of backticks inside it, and the engagement sheet's fence cannot be closed from inside either.
+- `render_report.py`: RESILIENCE-3 read "met within this budget" after one failed attempt, with no sample size. It now shows the sample size, says "inconclusive" below 3 attempted functions, and still counts a single recovery as evidence that the control is not met. `score_exposure.py` flags a low sample and the report repeats it.
+- `score_exposure.py`, `render_report.py`: RI 74.6 was printed as 75 but banded MEDIUM, against the documented "75 and above HIGH". RI is now rounded first and the bands apply to the printed number (`ri_exact` keeps the decimals in the JSON).
+- `score_exposure.py`: printed "(None per function)" when nothing was recovered, and its docstring cited `references/rubric.md`, which does not exist.
+- Docs: the README and the real-PE example quoted 207 and 66 cases and 7 boundary cases; the generator had stopped emitting duplicates, so the code prints 205, 64 and 5. Corrected, and a test now ties the quoted numbers to the generator so they cannot drift again.
+- Docs: `routes.md` recommended `marshal.load` on an untrusted `.pyc`; CPython's documentation says `marshal` is not secure against erroneous or maliciously constructed data. It now recommends `pycdas` or `pydisasm` (xdis, which parses the file with its own code), warns against unmarshalling or importing untrusted bytecode, and `verification.md` warns that importing an untrusted Python original runs its code.
+- Docs: `work/symbols.csv` was listed as something the tools produce, but nothing writes it and its columns were not defined. It is now documented as a file you keep, with its columns, in `names-and-types.md`.
+- CI: a `ghidra` job (informational) installs a Ghidra release checked against a pinned SHA-256 and runs the tests that execute the Java export script. The other jobs have no Ghidra, so they skip those tests.
+- 19 new tests (169 in total). Tests now also check that every `references/*.md` file mentioned in the docs exists, and the regenerated sample report reflects the new wording.
+
 ## 0.4.3
 
 Fixed. A third public review, run against real Ghidra, found these; each was reproduced before it was fixed.

@@ -12,8 +12,10 @@
     "X": "1 secret-like, 1 URLs, 0 IPs, 0 build paths",
     "R": "4 of 4 attempted functions recovered in 4 attempts"
   },
-  "ri": 76.0,
+  "ri": 76,
+  "ri_exact": 76.0,
   "band": "HIGH",
+  "partial": false,
   "surface_inconclusive": false,
   "recovery": {
     "attempted": 4,
@@ -27,7 +29,8 @@
       "pinned_to_this_build": 4,
       "unpinned": 0,
       "other_build_excluded": 0
-    }
+    },
+    "low_sample": false
   },
   "scan_truncated": false,
   "malformed": false

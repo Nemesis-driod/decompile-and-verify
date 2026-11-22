@@ -15,6 +15,43 @@ jobs:
         run: |
           pip install "git+https://github.com/agentskills/agentskills.git#subdirectory=skills-ref"
           for d in skills/*/; do skills-ref validate "$d"; done
+  ghidra:
+    # Runs the tests that execute the Java export script under a real Ghidra (the other jobs have no Ghidra, so they skip
+    # them). Informational: the download is large and this job has not run on GitHub's runners before.
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 25
+    env:
+      GHIDRA_RELEASE: Ghidra_12.1.4_build
+      GHIDRA_ZIP: ghidra_12.1.4_PUBLIC_20260921.zip
+      GHIDRA_SHA256: ddac49f903da9d5bac833e5cc79395098b9c33cfd3279be5f31bd00387d2d4db
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - run: sudo apt-get update && sudo apt-get install -y gcc binutils
+      - name: Cache Ghidra
+        id: ghidra-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/ghidra
+          key: ghidra-${{ env.GHIDRA_SHA256 }}
+      - name: Download Ghidra (checked against a pinned SHA-256)
+        if: steps.ghidra-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/ghidra.zip" "https://github.com/NationalSecurityAgency/ghidra/releases/download/${GHIDRA_RELEASE}/${GHIDRA_ZIP}"
+          echo "${GHIDRA_SHA256}  $RUNNER_TEMP/ghidra.zip" | sha256sum -c -
+          mkdir -p ~/ghidra
+          unzip -q "$RUNNER_TEMP/ghidra.zip" -d ~/ghidra
+      - name: Run the live Ghidra tests
+        run: |
+          export GHIDRA_HOME="$(echo ~/ghidra/ghidra_*)"
+          python -m unittest tests.test_scripts.GhidraExportTests -v
   portable:
     # Runs the platform-independent tests (the ones that build ELF binaries skip themselves).
     # Informational: a failure here does not fail the main check.

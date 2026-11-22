@@ -6,7 +6,7 @@ compatibility: Needs a shell and Python 3.9+. Native targets need Ghidra and a J
 metadata:
   author: Nemesis-driod
   homepage: https://github.com/Nemesis-driod/decompile-and-verify
-  version: "0.4.3"
+  version: "0.4.4"
 ---
 
 # Decompile and verify
@@ -60,7 +60,7 @@ A match proves the same machine code and data, not the author's source: differen
 3. Write `work/attempts/<function>/attempt_<n>.c`, one file per attempt, so a good attempt is never overwritten by a worse edit.
 4. Verify. Before the next attempt, state in one sentence why it failed and what the next change should fix. Change one thing at a time.
 5. Same failure three times: change approach (new hypothesis, different oracle, or ask the user). About ten attempts: mark `skipped` with the best diff and move on.
-6. Record the result with `ledger.py add work/ledger.csv --address 0x... --name ... --status matched|equivalent-tested|unverified|skipped --oracle "..." --attempts N --seconds S --notes "..." --build <the binary> --candidate <the file you verified> --corpus <the inputs or cases>`. The three hashes bind the verdict to its evidence. Never put secrets in notes. Commit only when the verdict improved. Record what you learned in `work/types.h` and `work/symbols.csv`; a shared header makes every later function cheaper.
+6. Record the result with `ledger.py add work/ledger.csv --address 0x... --name ... --status matched|equivalent-tested|unverified|skipped --oracle "..." --attempts N --seconds S --notes "..." --build <the binary> --candidate <the file you verified> --corpus <the inputs or cases>`. The three hashes bind the verdict to its evidence. Never put secrets in notes. Commit only when the verdict improved. Record what you learned in `work/types.h` and `work/symbols.csv` (format in `references/names-and-types.md`); a shared header makes every later function cheaper.
 
 ## Gotchas
 

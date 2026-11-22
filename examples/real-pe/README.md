@@ -17,7 +17,7 @@ python3 make_cases.py                       # header buffers that exercise each 
 python3 ../../skills/decompile-and-verify/scripts/verify_emulated.py \
   --binary WinHelloCPP.exe --address 0x00406af0 --args ptr --ret i32 --ptr-len 128 \
   --candidate-py candidate.py:validate_image_base --cases header_cases.jsonl --random 50
-# RESULT: EQUIVALENT_ON 66 cases (emulated original vs candidate; 7 boundary, 59 random or from file; a sample, not a proof)
+# RESULT: EQUIVALENT_ON 64 cases (emulated original vs candidate; 5 boundary, 59 random or from file; a sample, not a proof)
 ```
 
 3. The negative control must fail:
@@ -26,7 +26,7 @@ python3 ../../skills/decompile-and-verify/scripts/verify_emulated.py \
 python3 ../../skills/decompile-and-verify/scripts/verify_emulated.py \
   --binary WinHelloCPP.exe --address 0x00406af0 --args ptr --ret i32 --ptr-len 128 \
   --candidate-py candidate.py:wrong_magic --cases header_cases.jsonl --random 50
-# RESULT: DIFFERS on 5 of 66 cases (treat as a failure)
+# RESULT: DIFFERS on 5 of 64 cases (treat as a failure)
 ```
 
 The random buffers almost never start with `MZ`, so they only exercise the "return 0" path. The structured cases in `header_cases.jsonl` are what reach the rest of the function, which is why the oracle accepts a cases file.

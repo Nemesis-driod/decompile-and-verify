@@ -7,7 +7,7 @@
 
 A decompiler's output is a hypothesis. These skills give your coding agent a method, scripts that print a verdict instead of an opinion, and a way to measure how much of a build an agent can recover and at what cost.
 
-> **Status: v0.4.3, beta.** Verified end to end: native ELF and 32-bit PE (Ghidra 12.1.4), Java JARs (jadx, CFR, Vineflower), Electron asar, PyInstaller extraction, WebAssembly (wabt), rizin. The emulated oracle is verified on stripped x86-64 and x86-32 ELF functions and on a function from a real 32-bit Windows executable. **Not run yet:** .NET, an APK, Mach-O, Unity IL2CPP, retro ROMs. [`routes.md`](skills/decompile-and-verify/references/routes.md) has the full table with versions. 150 unit tests, both skills pass the Agent Skills validator, Claude Code's plugin validator passes, and the `npx skills` CLI discovers both skills.
+> **Status: v0.4.4, beta.** Verified end to end: native ELF and 32-bit PE (Ghidra 12.1.4), Java JARs (jadx, CFR, Vineflower), Electron asar, PyInstaller extraction, WebAssembly (wabt), rizin. The emulated oracle is verified on stripped x86-64 and x86-32 ELF functions and on a function from a real 32-bit Windows executable. **Not run yet:** .NET, an APK, Mach-O, Unity IL2CPP, retro ROMs. [`routes.md`](skills/decompile-and-verify/references/routes.md) has the full table with versions. 169 unit tests, both skills pass the Agent Skills validator, Claude Code's plugin validator passes, and the `npx skills` CLI discovers both skills.
 
 ## Why verify
 
@@ -90,10 +90,10 @@ A function inside a stripped executable can also be checked on its own. `verify_
 
 ```text
 $ python3 skills/decompile-and-verify/scripts/verify_emulated.py --binary sample_stripped --address 0x101250 --image-base 0x100000 --args ptr --ret u32 --candidate-lib cand_checksum.so --symbol fnv1a_16
-RESULT: EQUIVALENT_ON 207 cases (emulated original vs candidate; 7 boundary, 200 random or from file; a sample, not a proof)
+RESULT: EQUIVALENT_ON 205 cases (emulated original vs candidate; 5 boundary, 200 random or from file; a sample, not a proof)
 
 $ # negative control: one constant changed
-RESULT: DIFFERS on 207 of 207 cases (treat as a failure)
+RESULT: DIFFERS on 205 of 205 cases (treat as a failure)
 ```
 
 The same oracle checked a candidate written from Ghidra's decompiled C against a function in a real 32-bit Windows executable: [`examples/real-pe`](examples/real-pe).
@@ -108,7 +108,7 @@ The same oracle checked a candidate written from Ghidra's decompiled C against a
 
 Requirements: Python 3.9+. Native targets also need [Ghidra](https://github.com/NationalSecurityAgency/ghidra/releases) and a full JDK 21+ with `javac` (a JRE alone fails with a misleading error). The matching oracle needs gcc and objdump; the emulated oracle needs `pip install unicorn`. The skills ask before installing anything.
 
-Context cost, from Claude Code's own estimate (`claude plugin details`): about 319 tokens always on (the two descriptions), and about 2.3k and 1.4k tokens when `decompile-and-verify` or `decompile-assess` fires.
+Context cost, from Claude Code's own estimate (`claude plugin details`): about 319 tokens always on (the two descriptions), and about 2.3k and 1.5k tokens when `decompile-and-verify` or `decompile-assess` fires.
 
 | | Linux | macOS | Windows |
 |---|---|---|---|

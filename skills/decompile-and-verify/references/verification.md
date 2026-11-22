@@ -46,7 +46,7 @@ Hidden files in the inputs folder (`.gitkeep`, `.DS_Store`) are not test cases.
 
 Choose inputs on purpose: boundaries first (0, negative, maximum, empty, off-by-one around every comparison in the code), then random, then inputs from real usage. Do not derive every input from the decompiled code you are testing. Differential fuzzing (AFL++ or libFuzzer generating inputs, both implementations compared on each) finds what hand-picked inputs miss.
 
-For a Python target, import the original and the rewrite as modules and compare function by function (`examples/python-bundle/diff_funcs.py` in the repository is a ready example). For a shared library, call both through `ctypes` and compare.
+For a Python target, import the original and the rewrite as modules and compare function by function (`examples/python-bundle/diff_funcs.py` in the repository is a ready example). Importing runs a module's top-level code, so do this for an untrusted original only in a throwaway VM or container. For a shared library, call both through `ctypes` and compare.
 
 ## Differential testing, one function (emulated)
 

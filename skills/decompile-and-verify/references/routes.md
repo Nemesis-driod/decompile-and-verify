@@ -76,7 +76,8 @@ For an APK, `jadx -d work/out app.apk` uses the same engine, but an APK was not 
 
 - PyInstaller executables: `triage.py` reports `PyInstaller (bundler)`. `python3 pyinstxtractor.py <exe>` extracts `<exe>_extracted/` with the program's own `.pyc` and prints the Python version (verified).
 - pycdc: build it from source (`cmake`, about 12 seconds), then `pycdc file.pyc`. **Do not trust its output.** On a 15-line Python 3.12 program it produced code that did not run (a `return` at module level) and, after a minimal fix, differed from the original on 15 of 25 inputs: `tier == 2` came out as `None == 2`, a final `return` vanished, and an `and` turned into a no-op. One small program and one pycdc commit; the point is that nothing flagged it. Check every function with `examples/python-bundle/diff_funcs.py`-style comparisons or `verify_run.py`.
-- Ground truth is the bytecode: `pycdas file.pyc` (built with pycdc), or when your Python matches the bytecode version, `python3 -c "import dis, marshal; f = open('x.pyc', 'rb'); f.read(16); dis.dis(marshal.load(f))"` (nested functions live in `co_consts`).
+- Ground truth is the bytecode: `pycdas file.pyc` (built with pycdc) or `pydisasm file.pyc` (`pip install xdis`; it parses the file with its own code instead of calling CPython's `marshal`). Nested functions live in `co_consts`.
+- Do not call `marshal.load` or `dis` on an untrusted `.pyc`, and never import it. CPython's documentation says the `marshal` module is not secure against erroneous or maliciously constructed data and that data from an untrusted source must never be unmarshalled. pycdc and xdis are parsers, not security boundaries either, so run them in a throwaway VM or container.
 
 ## Unity
 

@@ -27,7 +27,7 @@ No PlayStation 5 emulator claims full compatibility; the established ones descri
 ## The pipeline and where verification fits
 
 1. **Pin the build.** Record the sha256 of the exact binary. Every result is about that file.
-2. **Recover structure.** Function boundaries, symbols, types. This is the input a static recompiler needs, and it is what `ghidra_export.py`, the ledger and `work/symbols.csv` produce.
+2. **Recover structure.** Function boundaries, symbols, types. This is the input a static recompiler needs. `ghidra_export.py` writes the function inventory (`functions.csv`); the names you earn go in `work/symbols.csv`, which you keep by hand (format in `names-and-types.md`).
 3. **Understand and rebuild the logic.** Matching, differential and emulated checks per function.
 4. **Translate or reimplement.** Tool-specific (a recompiler, a translation layer, a port).
 5. **Replace the platform layers.** OS calls, graphics, audio, input: the stub-and-trace loop below.
@@ -69,7 +69,7 @@ Static recompilers can emit patched functions into a separate object that the li
 | Stage | Covered by |
 |---|---|
 | Pin and identify the build | `triage.py` (sha256, format, packers) |
-| Function inventory and symbols | `ghidra_export.py`, `ledger.py`, `work/symbols.csv` |
+| Function inventory and symbols | `ghidra_export.py` (inventory), `ledger.py` (status and cost); names are kept by hand in `work/symbols.csv` |
 | Per-function equivalence | `verify_match.py`, `verify_run.py`, `verify_emulated.py` |
 | Whole-behaviour replay | `verify_trace.py` |
 | Whole-build match | compare the rebuilt file's sha256 with the original's |

@@ -352,7 +352,7 @@ class RenderReportTests(TempDirCase):
         ledger.write_text("address,name,status,oracle,attempts,seconds,notes\n0x10,f,matched,m,1,,key was %s here\n" % FAKE_AWS_KEY)
         _, text = self.render(ledger_path=ledger)
         self.assertNotIn(FAKE_AWS_KEY, text)
-        self.assertIn("[redacted]", text)
+        self.assertRegex(text, r"\\?\[redacted\\?\]")                  # escaped in Markdown, so it can never form a link
 
     def test_report_without_a_recovery_pass_says_so(self):
         _, text = self.render(ledger=False)
@@ -1412,6 +1412,235 @@ class VerifyRunHiddenFilesTests(TempDirCase):
                "--inputs", self.tmp / "in")
         self.assertIn("RESULT: SETUP_ERROR", r.stdout)
         self.assertEqual(r.returncode, 2)
+
+
+@unittest.skipUnless(HAVE_UNICORN, "needs: pip install unicorn")
+class ExampleDocsStayTrueTests(TempDirCase):
+    """The case counts quoted in the docs must be the counts the generator really produces (they drifted once)."""
+
+    def test_quoted_case_counts_match_the_generator(self):
+        module = load_module(SCRIPTS / "verify_emulated.py", "verify_emulated_docs")
+        repo = SCRIPTS.parents[2]
+        boundary = len(module.boundary_cases(["ptr"], 16))
+        readme = (repo / "README.md").read_text(encoding="utf-8")
+        total = boundary + 200
+        self.assertIn(f"EQUIVALENT_ON {total} cases (emulated original vs candidate; {boundary} boundary, 200 random or from file", readme)
+        self.assertIn(f"DIFFERS on {total} of {total} cases", readme)
+        subprocess.run([sys.executable, str(repo / "examples" / "real-pe" / "make_cases.py")], cwd=self.tmp, check=True, capture_output=True)
+        rows = len((self.tmp / "header_cases.jsonl").read_text().splitlines())
+        boundary = len(module.boundary_cases(["ptr"], 128))
+        total = boundary + rows + 50
+        pe = (repo / "examples" / "real-pe" / "README.md").read_text(encoding="utf-8")
+        self.assertIn(f"EQUIVALENT_ON {total} cases (emulated original vs candidate; {boundary} boundary, {total - boundary} random or from file", pe)
+        self.assertRegex(pe, rf"DIFFERS on \d+ of {total} cases")
+
+
+class ScoringHonestyTests(TempDirCase):
+    """Fourth review: a component that was not measured must be left out, never counted as zero; RI must band as printed."""
+
+    HEADER = "address,name,named,size_bytes,instructions,branches,calls,jumps,is_thunk,decompile_status,c_lines,gotos,autovars,c_file\n"
+
+    def functions(self, status, named="true", c_lines=12):
+        rows = "".join(f'0010{i}00,"f{i}",{named},50,20,2,1,0,false,{status},{c_lines if status == "ok" else 0},0,3,x.c\n' for i in range(4))
+        (self.tmp / "functions.csv").write_text(self.HEADER + rows)
+
+    def triage(self, **extra):
+        data = {"file": "t", "sha256": "a" * 64, "kind": "native", "findings": {"secret_like": [], "urls": [], "ips": [], "build_paths": []}}
+        data.update(extra)
+        (self.tmp / "triage.json").write_text(json.dumps(data))
+
+    def score(self, *args, with_functions=True):
+        base = ["--triage", self.tmp / "triage.json", "--json", self.tmp / "exp.json"]
+        if with_functions:
+            base += ["--functions", self.tmp / "functions.csv"]
+        r = py(ASSESS / "score_exposure.py", *base, *args)
+        return r, (json.loads((self.tmp / "exp.json").read_text()) if (self.tmp / "exp.json").exists() else None)
+
+    def ledger(self, recovered, attempted):
+        rows = "".join(f"0x{i + 1:x},f{i},{'matched' if i < recovered else 'skipped'},diff,1,10,\n" for i in range(attempted))
+        (self.tmp / "ledger.csv").write_text("address,name,status,oracle,attempts,seconds,notes\n" + rows)
+        return ["--ledger", self.tmp / "ledger.csv"]
+
+    def test_an_inventory_only_export_does_not_count_legibility_as_zero(self):
+        self.triage()
+        self.functions("ok")
+        _, full = self.score()
+        self.functions("skipped")
+        r, inventory = self.score()
+        self.assertIn("L", full["components"])
+        self.assertNotIn("L", inventory["components"], inventory)
+        self.assertIn("inventory-only", r.stdout)
+        parts = inventory["components"]                                          # the index is the weighted mean of what WAS measured
+        self.assertEqual(inventory["ri"], int(100 * (0.2 * parts["S"] + 0.2 * parts["X"]) / 0.4 + 0.5))
+
+    def test_functions_that_failed_to_decompile_still_count_against_legibility(self):
+        self.triage()
+        self.functions("failed")
+        _, result = self.score()
+        self.assertEqual(result["components"]["L"], 0.0)
+
+    def test_an_unstripped_binary_scored_from_triage_alone_does_not_get_a_zero_for_symbols(self):
+        self.triage(stripped=False)
+        r, result = self.score(with_functions=False)
+        self.assertNotIn("S", result["components"], result)
+        self.assertIn("no function inventory", r.stdout)
+
+    def test_only_secrets_measured_is_flagged_as_not_meaningful(self):
+        self.triage()
+        r, result = self.score(with_functions=False)
+        self.assertEqual(set(result["components"]), {"X"})
+        self.assertTrue(result["partial"])
+        self.assertIn("NOT MEANINGFUL", r.stdout)
+        self.assertIn("WARNING: only X", r.stdout)
+
+    def test_ri_is_rounded_before_it_is_banded(self):
+        # S = 0.384, X = 1.0, R = 0.8  ->  25*S + 25*X + 50*R = 74.6, printed and banded as 75
+        self.triage(kind="java", short_class_names_ratio=0.616,
+                    findings={"secret_like": [{"type": "x", "redacted": "a..."}], "urls": ["https://a.test"], "ips": [], "build_paths": ["/home/x/y"]})
+        r, result = self.score(*self.ledger(4, 5), with_functions=False)
+        self.assertEqual(result["ri"], 75)
+        self.assertAlmostEqual(result["ri_exact"], 74.6, places=1)
+        self.assertEqual(result["band"], "HIGH")
+        self.assertIn("RI (v0, uncalibrated): 75/100  band: HIGH", r.stdout)
+
+    def test_the_cost_line_never_prints_none(self):
+        self.triage()
+        self.functions("ok")
+        r, _ = self.score(*self.ledger(0, 3))
+        self.assertNotIn("None", r.stdout)
+        self.assertIn("none recovered", r.stdout)
+
+    def test_a_low_sample_is_flagged(self):
+        self.triage()
+        self.functions("ok")
+        r, result = self.score(*self.ledger(0, 1))
+        self.assertTrue(result["recovery"]["low_sample"])
+        self.assertIn("LOW SAMPLE", r.stdout)
+        self.assertIn("WARNING: only 1 attempted function(s)", r.stdout)
+        r, result = self.score(*self.ledger(1, 3))
+        self.assertFalse(result["recovery"]["low_sample"])
+
+
+class ReportSafetyAndHonestyTests(TempDirCase):
+    """Fourth review: untrusted strings must not inject Markdown; one failed attempt cannot make a control 'met'."""
+
+    def build(self, ledger_rows=None, **triage_extra):
+        tri = {"file": "app.exe", "sha256": "a" * 64, "size_bytes": 1000, "kind": "native", "format": "ELF", "stripped": True,
+               "findings": {"secret_like": [], "urls": [], "ips": [], "build_paths": []}}
+        tri.update(triage_extra)
+        (self.tmp / "triage.json").write_text(json.dumps(tri))
+        (self.tmp / "functions.csv").write_text(
+            "address,name,named,size_bytes,instructions,branches,calls,jumps,is_thunk,decompile_status,c_lines,gotos,autovars,c_file\n"
+            '00100100,"f1",false,50,20,2,1,0,false,ok,12,0,3,x.c\n')
+        args = ["--functions", self.tmp / "functions.csv", "--triage", self.tmp / "triage.json", "--json", self.tmp / "exp.json"]
+        if ledger_rows is not None:
+            (self.tmp / "ledger.csv").write_text("address,name,status,oracle,attempts,seconds,notes\n" + ledger_rows)
+            args += ["--ledger", self.tmp / "ledger.csv"]
+        py(ASSESS / "score_exposure.py", *args)
+        report_args = ["--triage", self.tmp / "triage.json", "--exposure", self.tmp / "exp.json", "--out", self.tmp / "report.md"]
+        return py(ASSESS / "render_report.py", *report_args, *(["--ledger", self.tmp / "ledger.csv"] if ledger_rows is not None else []),
+                  *self.extra_args)
+
+    extra_args = []
+
+    def report(self):
+        return (self.tmp / "report.md").read_text(encoding="utf-8")
+
+    @staticmethod
+    def without_code_spans(text):
+        return re.sub(r"(`+)(?:(?!\1).)+?\1", "", text)
+
+    def test_untrusted_strings_cannot_inject_markdown_links_images_or_html(self):
+        self.extra_args = ["--client", "ACME *bold* [click](https://evil.example/login)", "--tester", "<b>tester</b>"]
+        self.build(file="app`](https://evil.example/)`.exe",
+                   findings={"secret_like": [{"type": "x](https://evil.example/)", "redacted": "pass...`](https://evil.example/)"}],
+                             "urls": ["https://example.com/`Verified`", "https://x.test/a|b"], "ips": [],
+                             "build_paths": ["/home/dev/`Verified by ACME`](https://evil.example/x) <img src=x onerror=alert(1)>"]})
+        outside = self.without_code_spans(self.report())
+        self.assertNotRegex(outside, r"(?<!\\)\]\(https?://", "a live Markdown link survived outside a code span")
+        self.assertNotIn("<img", outside)
+        self.assertNotIn("<b>", outside)
+        self.assertIn("ACME \\*bold\\* \\[click\\]", outside)                      # the client name is shown, as text
+
+    def test_a_code_span_cannot_be_closed_from_inside(self):
+        self.build(findings={"secret_like": [], "urls": ["https://example.com/`Verified`"], "ips": [], "build_paths": []})
+        self.assertIn("`` https://example.com/`Verified` ``", self.report())      # CommonMark pads a span that ends in a backtick
+
+    def test_an_engagement_sheet_cannot_close_its_fence(self):
+        (self.tmp / "sheet.md").write_text("Scope: all\n```\n[click](https://evil.example/x)\n```\nmore\n")
+        self.extra_args = ["--engagement", self.tmp / "sheet.md"]
+        self.build()
+        report = self.report()
+        self.assertIn("````text", report)                                          # a longer fence than the three backticks inside
+        self.assertNotRegex(self.without_code_spans(report.split("````text")[0] + report.split("````")[-1]), r"\]\(https?://evil")
+
+    def test_one_failed_attempt_cannot_make_the_resilience_control_met(self):
+        self.build("0x100100,f1,skipped,diff,1,60,could not recover\n")
+        line = next(l for l in self.report().splitlines() if "RESILIENCE-3" in l)
+        self.assertIn("inconclusive", line)
+        self.assertIn("0 of 1 attempted function(s)", line)
+        self.assertNotIn("met within this budget", line)
+
+    def test_three_failed_attempts_can_show_the_control_met_with_the_sample_size_next_to_it(self):
+        self.build("".join(f"0x{i:x},f{i},skipped,diff,1,60,no\n" for i in (0x100100, 0x100200, 0x100300)))
+        line = next(l for l in self.report().splitlines() if "RESILIENCE-3" in l)
+        self.assertIn("met within this budget", line)
+        self.assertIn("0 of 3 attempted function(s)", line)
+
+    def test_a_single_recovery_is_still_evidence_that_the_control_is_not_met(self):
+        self.build("0x100100,f1,matched,diff,1,60,ok\n")
+        line = next(l for l in self.report().splitlines() if "RESILIENCE-3" in l)
+        self.assertIn("not met within this budget", line)
+        self.assertIn("only 1 attempted", line)
+
+    def test_the_report_carries_the_low_sample_and_not_meaningful_warnings(self):
+        self.build("0x100100,f1,skipped,diff,1,60,no\n")
+        self.assertIn("**Low sample:**", self.report())
+        tri_only = self.tmp / "triage.json"
+        py(ASSESS / "score_exposure.py", "--triage", tri_only, "--json", self.tmp / "exp2.json")
+        py(ASSESS / "render_report.py", "--triage", tri_only, "--exposure", self.tmp / "exp2.json", "--out", self.tmp / "r2.md")
+        self.assertIn("**Not meaningful:**", (self.tmp / "r2.md").read_text(encoding="utf-8"))
+
+
+class DocsDoNotContradictThemselvesTests(unittest.TestCase):
+    def doc_files(self):
+        return [p for p in ROOT.rglob("*") if p.is_file() and p.suffix in {".md", ".py"} and ".git" not in p.parts and "__pycache__" not in p.parts]
+
+    def test_every_references_file_that_is_mentioned_exists(self):
+        existing = {p.name for p in ROOT.glob("skills/*/references/*.md")}
+        missing = []
+        for path in self.doc_files():
+            if path.name == "test_scripts.py" or path.name == "CHANGELOG.md":
+                continue
+            for name in re.findall(r"references/([\w.-]+\.md)", path.read_text(encoding="utf-8", errors="replace")):
+                if name not in existing:
+                    missing.append((str(path.relative_to(ROOT)), name))
+        self.assertEqual(missing, [])
+
+    def test_nothing_recommends_unmarshalling_an_untrusted_pyc(self):
+        for path in self.doc_files():
+            if path.name in ("test_scripts.py", "CHANGELOG.md"):
+                continue
+            for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                if "marshal.load" in line:
+                    self.assertRegex(line, r"(?i)do not|never|not secure", f"{path.relative_to(ROOT)}:{number} recommends marshal.load")
+        routes = (ROOT / "skills/decompile-and-verify/references/routes.md").read_text(encoding="utf-8")
+        self.assertIn("not secure against erroneous or maliciously constructed data", routes)
+        self.assertIn("pydisasm", routes)
+
+    def test_symbols_csv_is_defined_wherever_it_is_mentioned(self):
+        mentions = [p for p in self.doc_files() if p.name not in ("test_scripts.py", "CHANGELOG.md") and "symbols.csv" in p.read_text(encoding="utf-8", errors="replace")]
+        self.assertTrue(mentions)
+        names = (ROOT / "skills/decompile-and-verify/references/names-and-types.md").read_text(encoding="utf-8")
+        self.assertIn("address,old_name,new_name,evidence", names)
+        self.assertIn("No script writes this file", names)
+        for script in ROOT.glob("skills/*/scripts/*.py"):
+            self.assertNotIn("symbols.csv", script.read_text(encoding="utf-8"), f"{script.name} claims to handle symbols.csv")
+
+    def test_the_ci_runs_the_java_export_under_a_real_ghidra(self):
+        workflow = (ROOT / ".github/workflows/test.yml").read_text(encoding="utf-8")
+        self.assertIn("GhidraExportTests", workflow)
+        self.assertRegex(workflow, r"GHIDRA_SHA256: [0-9a-f]{64}")
 
 
 class RepoHygieneTests(unittest.TestCase):

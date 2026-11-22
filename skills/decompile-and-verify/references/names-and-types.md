@@ -40,6 +40,17 @@ Mark inferred names, for example `/* inferred: wraps CreateFileW */`. A confiden
 
 The sample build in `examples/sample` shows the first row at work: stripped of every name, the checksum function still announces FNV-1a through two constants.
 
+## The names file: `work/symbols.csv`
+
+No script writes this file; you (or the agent) keep it as names are earned, so that every later function, the report and any recompiler input can use them. One row per renamed function or global:
+
+```csv
+address,old_name,new_name,evidence
+0x101250,FUN_00101250,fnv1a_16,constants 0x811c9dc5 and 0x01000193; matched in the differential test (40 inputs)
+```
+
+`address` is hexadecimal in the address space your tool shows; `evidence` says why the name is believed (a constant, a string, a verified function), so a name never outlives its reason. `ledger.py` tracks status and cost, not names. If you only ever have `FUN_` names, an empty or missing file is correct.
+
 ## Types and structs
 
 - Infer layouts from offsets across at least three call sites, not one. Note padding and alignment for the original ABI.

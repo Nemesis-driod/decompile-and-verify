@@ -6,7 +6,7 @@ compatibility: Builds on the decompile-and-verify skill installed alongside it. 
 metadata:
   author: Nemesis-driod
   homepage: https://github.com/Nemesis-driod/decompile-and-verify
-  version: "0.4.3"
+  version: "0.4.4"
 ---
 
 # Decompile assessment
@@ -45,7 +45,7 @@ python3 scripts/score_exposure.py --functions work/export/functions.csv --triage
         --ledger work/ledger.csv --json work/exposure.json
 ```
 
-The Recoverability Index is 100 times the weighted mean of four components, each 0 to 1 where 1 is most exposed: S symbols (0.2), L legibility of decompiled output (0.2), X embedded secrets, endpoints and build paths (0.2), R share of attempted functions an agent recovered (0.4). Without a ledger, R is dropped and the rest are re-weighted. Bands: 75 and above HIGH exposure, 40 to 74 MEDIUM, below 40 LOW.
+The Recoverability Index is 100 times the weighted mean of four components, each 0 to 1 where 1 is most exposed: S symbols (0.2), L legibility of decompiled output (0.2), X embedded secrets, endpoints and build paths (0.2), R share of attempted functions an agent recovered (0.4). Without a ledger, R is dropped and the rest are re-weighted. Bands: 75 and above HIGH exposure, 40 to 74 MEDIUM, below 40 LOW. RI is rounded to a whole number first and the bands apply to that number. A component that was not measured is left out and named in the output: S without a function inventory (unless the build is managed or has debug info), L after an inventory-only `ghidra_export.py --no-decompile` export, R without a ledger. With only X measured the index is flagged as not meaningful. With fewer than 3 attempted functions R is flagged as a low sample, and the report calls RESILIENCE-3 inconclusive instead of met.
 
 Only ledger rows pinned to this build (or not pinned at all, which are trusted as given) count toward R; rows verified against a different build are excluded and the output says so. RI is a v0, uncalibrated communication device. Always show the components and the cost to recover beside it. If triage reports a packer or protector, or very high entropy, the static surface is inconclusive: test the unpacked or in-memory image.
 
