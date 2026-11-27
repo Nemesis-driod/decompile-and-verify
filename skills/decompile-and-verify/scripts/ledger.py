@@ -11,6 +11,7 @@ STATUS is one of: matched, equivalent-tested, unverified, skipped. Adding a row 
 ledger replaces it, so a function that was skipped and later recovered ends up with one final row. Attempts and seconds
 accumulate across updates, because the total cost to recover a function is what the assessment measures.
 
+Several ledger.py add calls at the same moment are safe: writers take a lock file (ledger.csv.lock) next to the ledger.
 A status is only as good as the evidence behind it. Pass --build (the binary under test, or its sha256), --candidate
 (the source you verified) and --corpus (the inputs or cases you verified it with) and the row records their SHA-256.
 `check` then reports rows whose build differs, whose candidate or corpus changed since verification, or that were never
@@ -21,13 +22,16 @@ Exit codes: 0 ok, 1 stale rows found by `check`, 2 setup problem or an invalid l
 """
 import argparse
 import csv
+import contextlib
 import hashlib
+import io
 import math
 import os
 import re
 import signal
 import sys
 import tempfile
+import time
 
 if hasattr(signal, "SIGPIPE"):
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)
@@ -66,8 +70,8 @@ def path_sha256(path):
     if os.path.isdir(path):
         h = hashlib.sha256()
         for folder, dirs, files in os.walk(path):
-            dirs.sort()
-            for name in sorted(files):
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))             # .git, .DS_Store folders and the like
+            for name in sorted(f for f in files if not f.startswith(".")):          # .gitkeep, .DS_Store: verify_run.py ignores them too
                 full = os.path.join(folder, name)
                 h.update(f"{os.path.relpath(full, path).replace(os.sep, '/')}\0{file_sha256(full)}\n".encode())
         return h.hexdigest()
@@ -102,12 +106,21 @@ def load(path, must_exist=False):
         if must_exist:
             fail(f"{path} does not exist yet")
         return []
-    with open(path, newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        missing = REQUIRED - set(reader.fieldnames or [])
-        if missing:
-            fail(f"{path} is missing column(s) {sorted(missing)}. Expected at least: address,name,status,oracle,attempts,seconds,notes")
-        rows = [{c: (row.get(c) or "") for c in COLUMNS} for row in reader]
+    try:
+        with open(path, newline="", encoding="utf-8-sig") as f:               # utf-8-sig: Excel's "CSV UTF-8" starts with a byte-order mark
+            text = f.read()
+    except UnicodeDecodeError as e:
+        fail(f"{path} is not valid UTF-8 ({e.reason} at byte {e.start}). Excel's plain CSV format saves in the Windows code page; save the ledger as CSV UTF-8 (or re-save it as UTF-8) and try again.")
+    if not text.strip():
+        return []                                                              # a file that was only touch-ed is an empty ledger
+    header = text.splitlines()[0]
+    if header.count(";") > header.count(","):
+        fail(f"{path} looks semicolon-separated (Excel does that in some locales). Save it as comma-separated \"CSV UTF-8\" and try again.")
+    reader = csv.DictReader(io.StringIO(text, newline=""))
+    missing = REQUIRED - set(reader.fieldnames or [])
+    if missing:
+        fail(f"{path} is missing column(s) {sorted(missing)}. Expected at least: address,name,status,oracle,attempts,seconds,notes")
+    rows = [{c: (row.get(c) or "") for c in COLUMNS} for row in reader]
     errors = []
     for number, row in enumerate(rows, 2):                    # line 1 is the header
         errors += [f"line {number}: {p}" for p in problems_in(row)]
@@ -120,6 +133,9 @@ def load(path, must_exist=False):
 def save(path, rows):
     """Write the whole ledger to a temporary file in the same folder, then replace the old one in a single step."""
     folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
+    if os.path.exists(path) and not os.access(path, os.W_OK):                  # an atomic replace would ignore the file's read-only mode
+        fail(f"{path} is read-only; refusing to replace it. Make it writable (chmod u+w) if you meant to change it.")
     fd, tmp = tempfile.mkstemp(prefix=".ledger-", suffix=".tmp", dir=folder)
     try:
         with os.fdopen(fd, "w", newline="", encoding="utf-8") as f:
@@ -146,6 +162,36 @@ def build_hash(args):
     return ""
 
 
+@contextlib.contextmanager
+def locked(path, timeout=30.0, stale=20.0):
+    """Serialise writers: without a lock, two ledger.py add calls at the same moment both read the old ledger and the later
+    write silently drops the other's row. The lock is a file created exclusively next to the ledger (works on every platform)."""
+    target = os.path.abspath(path)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    lock, deadline = target + ".lock", time.time() + timeout
+    while True:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode())
+            os.close(fd)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(lock) > stale:               # left behind by a writer that was killed
+                    os.unlink(lock)
+                    continue
+            except OSError:
+                continue
+            if time.time() > deadline:
+                fail(f"another ledger.py has held {lock} for {timeout:g} seconds. If nothing else is running, delete that file.")
+            time.sleep(0.02)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(lock)
+
+
 def cmd_add(args):
     if args.attempts < 0 or not math.isfinite(args.seconds) or args.seconds < 0:
         fail("attempts must be a whole number and seconds a finite number, neither negative")
@@ -160,17 +206,18 @@ def cmd_add(args):
                 fail(f"--{flag} not found: {value}")
             row[col] = value
             row[f"{col}_sha256"] = path_sha256(value)
-    rows = load(args.ledger)
-    for i, existing in enumerate(rows):
-        if norm_address(existing["address"]) == row["address"]:
-            row["attempts"] = str(int(existing["attempts"] or 0) + args.attempts)           # cost accumulates across updates
-            total_seconds = float(existing["seconds"] or 0) + args.seconds
-            row["seconds"] = f"{total_seconds:g}" if total_seconds else ""
-            rows[i] = row
-            break
-    else:
-        rows.append(row)
-    save(args.ledger, rows)
+    with locked(args.ledger):                                                   # read, change and write as one step
+        rows = load(args.ledger)
+        for i, existing in enumerate(rows):
+            if norm_address(existing["address"]) == row["address"]:
+                row["attempts"] = str(int(existing["attempts"] or 0) + args.attempts)       # cost accumulates across updates
+                total_seconds = float(existing["seconds"] or 0) + args.seconds
+                row["seconds"] = f"{total_seconds:g}" if total_seconds else ""
+                rows[i] = row
+                break
+        else:
+            rows.append(row)
+        save(args.ledger, rows)
     print(f"RESULT: LEDGER_OK {row['address']} {row['name']} -> {row['status']} ({len(rows)} rows)")
     if not row["build_sha256"]:
         print("NOTE: this row is not pinned to a build. Pass --build <binary> so `check` can tell when it goes stale.")

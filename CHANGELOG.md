@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.5
+
+Fixed. A red build on GitHub's Linux runner, and a fifth review that re-tested the earlier fixes (some were only partly fixed) and added new findings. Each item was reproduced before it was fixed.
+- CI: `test_double_arguments_and_return` failed on GitHub with `UC_ERR_INSN_INVALID`. I reproduced its exact signature by compiling the same function with `-march=x86-64-v3`: at that level gcc turns `x*n + 0.5` into `vfmadd213sd` (FMA), which Unicorn 2.1.4 (the latest release) does not implement, so the runner's compiler evidently defaults to such code. The tests and the sample's `build.sh` now pin `-march=x86-64` (the sample's binary hash is unchanged). Probing one instruction family at a time: SSE4, AVX, BMI, BMI2, POPCNT and LZCNT run; FMA, AVX2 and F16C do not, and no emulated CPU model changes that. The error hint now names the families and says how to rebuild the original.
+- `verify_match.py`: `--func f --data on` compared whole data sections, so a correct `f` was rejected whenever the object also held `g`'s string, and per-function mode had no workable data check. With `--func`, only the data that function refers to is compared: each data relocation is followed to the bytes it points at (strings, constants, tables; x86-64 ELF).
+- `verify_match.py`: objdump prints a placeholder for a call or tail call (`<f+0x10>`, or the name of whatever starts at the next address), so a candidate that only declares `g` did not match a target that defines it. The relocation's symbol now names the target.
+- `verify_match.py`, `verify_run.py`: an unbalanced quote in `--cc` or `--original` raised a `ValueError`; it is now a setup error.
+- `verify_emulated.py`: a division by zero on the default boundary case `(0, 0)` ended in `EMULATION_ERROR` with a misleading "Check --abi" hint. The hint is accurate, and `--skip-faulting` skips inputs on which the original faults and counts them.
+- `verify_emulated.py`: `-0.0` and `+0.0` compared equal, so a candidate with the wrong sign of zero passed. They now differ (a tolerance ignores the sign).
+- `verify_emulated.py`: NaN and the infinities were never tested, so a mutant that differed only on NaN passed. NaN, both infinities, subnormals and the extremes of double are boundary values now.
+- `verify_emulated.py`: a Python candidate returning `None`, a list or NaN crashed the verifier with a traceback. Any wrong return type is a reported difference, and a float for an integer return type says to use `//` or `int()`.
+- `verify_emulated.py`: found while testing: candidate source was imported through Python's bytecode cache, which keys on the file's modification time in whole seconds and its size, so a candidate rewritten within a second to the same length ran the previous version. The source is compiled from the file, and a helper module next to the candidate can be imported.
+- `triage.py`: a zip whose "version needed" byte was corrupt raised `NotImplementedError`. Triage now gives a result whatever a parser raises, and a 900-file mutation fuzz is part of the tests.
+- `ledger.py`: several simultaneous `add` calls silently lost rows (16 parallel adds kept 4, every one exiting 0). Writers now take a lock file next to the ledger (a stale lock from a killed writer is cleared), so all 16 rows survive and 40 simultaneous updates to one function accumulate to exactly 40 attempts.
+- `ledger.py`: a UTF-8 BOM (Excel's "CSV UTF-8") was rejected with a misleading "missing column" message; a Windows-code-page file crashed with `UnicodeDecodeError` in `summary`, `check` and `add`; a semicolon-separated file got the same generic message; `add` into a missing folder raised `FileNotFoundError` and a touched empty file was rejected; a hidden `.DS_Store` in a pinned corpus folder made `check` report the corpus as changed (hidden files are now ignored, as `verify_run.py` ignores them; re-add a row if it pinned a corpus that contained hidden files); and `add` replaced a read-only ledger. Each now works or gives a clear message, and the scorer, report renderer and ranker accept a BOM and report a non-UTF-8 ledger clearly.
+- 27 net new tests (196 in total), including a 900-file mutation fuzz of triage and a 16-process ledger concurrency test; the ELF emulation tests no longer depend on the compiler's default instruction set.
+
 ## 0.4.4
 
 Fixed. A fourth review (items 16 to 25 of its list) covered the assessment skill and the docs. Each item was reproduced before it was fixed.

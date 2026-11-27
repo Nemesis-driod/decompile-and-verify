@@ -17,6 +17,10 @@ Argument types: i8 u8 i16 u16 i32 u32 i64 u64 f64 ptr   (ptr = a buffer; its fin
                 candidate never sees a length that is larger than its buffer.)
 Return types:   void i32 u32 i64 u64 f64 (also i8 u8 i16 u16). A pointer return is not supported: the emulated and the
                 native address spaces differ, so compare the pointed-to data or an offset instead.
+Floating-point: -0.0 and +0.0 differ (unless --float-tol is given); NaN, infinities, subnormals and the largest and smallest doubles
+are among the boundary values. Division: a boundary input such as (0, 0) makes a division fault in the original; --skip-faulting skips
+inputs on which the ORIGINAL raises a CPU exception and says how many. A Python candidate must return a number (an int for an
+integer return type), not None, a list or a string.
 Cases: boundary values for every argument, pairwise combinations of the boundary values of the first three arguments,
 plus --random N seeded random cases, plus any --cases file (JSON lines, one array of arguments per line; ptr values are
 hex strings). Boundaries and random values do not find bugs that need one specific constant (x == 7 and y == 13):
@@ -42,6 +46,7 @@ import random
 import signal
 import struct
 import sys
+import types
 
 # SIGPIPE keeps Python's default (ignored, raised as BrokenPipeError): this script talks to a candidate process through a
 # pipe and must survive that process dying. A closed stdout (piping into head) is handled at the bottom of the file.
@@ -55,6 +60,7 @@ SCRATCH, SCRATCH_SIZE = 0x20000000, 0x100000
 TLS, TLS_SIZE = 0x6E000000, 0x2000
 ELF_DYN_BASE = 0x10000000
 MAX_HEADERS = 256
+FLOAT_NAN, FLOAT_INF = float("nan"), float("inf")
 MAX_SECONDS = 86400            # one day: larger values only hide a hang
 MAX_INSNS = 1 << 40
 
@@ -221,7 +227,7 @@ def small_values(kind, ptr_len):
     if kind == "ptr":
         return [bytes(ptr_len), b"\xff" * ptr_len, ramp(ptr_len)]
     if kind == "f64":
-        return [0.0, 1.0, -1.0, 0.5, 1e300]
+        return [0.0, 1.0, -1.0, 0.5, 1e300, FLOAT_NAN, FLOAT_INF]
     width, signed = INT_TYPES[kind]
     lo, hi = (-(1 << (width - 1)), (1 << (width - 1)) - 1) if signed else (0, (1 << width) - 1)
     return sorted({0, 1, lo, hi} | ({-1} if signed else set()))
@@ -255,7 +261,8 @@ def slot_variants(kinds, slot, ptr_len):
     if kind == "ptr":
         variants = [b"\xff" * ptr_len, ramp(ptr_len), bytes((0x80 + j) & 0xFF for j in range(ptr_len)), b"\x01" * ptr_len]
     elif kind == "f64":
-        variants = [0.0, -0.0, 1.0, -1.0, 0.5, 2.5, 1e-300, 1e300, math.pi, 100.0, 255.0]
+        variants = [0.0, -0.0, 1.0, -1.0, 0.5, 2.5, 1e-300, 1e300, math.pi, 100.0, 255.0,
+                    FLOAT_NAN, FLOAT_INF, -FLOAT_INF, 5e-324, -5e-324, sys.float_info.max, sys.float_info.min]
     else:
         variants = int_bounds(kind)
     return [(v,) for v in variants]
@@ -482,6 +489,10 @@ def run_original(unicorn, img, entry, abi, kinds, ret, case, max_insns):
 
 
 def hint_for(reason):
+    if "UC_ERR_EXCEPTION" in reason:
+        return ("The original raised a CPU exception on this input, typically a division by zero. If that input is outside the "
+                "function's domain, add --skip-faulting to skip inputs on which the ORIGINAL faults (they are counted and reported), "
+                "or use --no-boundary with your own --cases.")
     if "FETCH_UNMAPPED" in reason:
         return ("The function jumped outside the loaded image: it probably calls an import or a library function (PLT or IAT). "
                 "Pick a leaf function, or verify the whole program with verify_run.py instead.")
@@ -491,7 +502,10 @@ def hint_for(reason):
     if "did not return within" in reason:
         return ("The original did not finish: A count or length argument larger than its buffer is the usual cause. Declare it with len32 (or len64) right after its ptr argument, for example --args ptr,len32, so the buffer and its length are generated together; or pass your own --cases with --no-boundary --random 0.")
     if "INSN_INVALID" in reason:
-        return "The emulator hit an instruction it does not support (for example a newer vector extension)."
+        return ("The emulator (Unicorn 2.1) hit an instruction it does not implement. In testing, FMA (vfmadd*), AVX2 (256-bit integer) and "
+                "F16C fail, while SSE4, AVX, BMI and POPCNT run. Code built for x86-64-v3 (-march=haswell, -march=native, or a compiler "
+                "that defaults to it) often uses them: rebuild the ORIGINAL with -march=x86-64 if you can, otherwise verify this function "
+                "through the whole program with verify_run.py.")
     return "Check --abi, --args and --address; see the usage text."
 
 
@@ -529,9 +543,15 @@ def make_candidate(spec):
         return call
     path, name = spec["py"]
     try:
-        module_spec = importlib.util.spec_from_file_location("candidate_module", path)
-        module = importlib.util.module_from_spec(module_spec)
-        module_spec.loader.exec_module(module)
+        # Compile the source directly. Importing it would go through Python's bytecode cache, which keys on the file's
+        # modification time in whole seconds and its size: a candidate rewritten within a second to the same length would run the
+        # PREVIOUS version, and the verdict would be about code you no longer have.
+        module = types.ModuleType("candidate_module")
+        module.__file__ = path
+        with open(path, encoding="utf-8") as f:
+            source = f.read()
+        sys.path.insert(0, os.path.dirname(path))         # so the candidate can import a helper that sits next to it
+        exec(compile(source, path, "exec"), module.__dict__)
         fn = getattr(module, name)
     except Exception as e:                                # a candidate file can fail in any way while loading
         raise SetupError(f"cannot load {name} from {path}: {type(e).__name__}: {e}")
@@ -636,8 +656,22 @@ def same(a, b, ret, tol):
     if ret == "void":
         return True
     if ret == "f64":
-        return a == b or (math.isnan(a) and math.isnan(b)) or (tol > 0 and math.isclose(a, b, rel_tol=tol, abs_tol=tol))
+        if a == b:
+            return a != 0 or tol > 0 or math.copysign(1.0, a) == math.copysign(1.0, b)      # -0.0 is not +0.0 when comparing exactly
+        return (math.isnan(a) and math.isnan(b)) or (tol > 0 and math.isclose(a, b, rel_tol=tol, abs_tol=tol))
     return wrap(ret, int(a)) == wrap(ret, int(b))
+
+
+def check_return(ret, value):
+    """None when value is a possible result for the declared return type, else a short description of what is wrong."""
+    if ret == "void":
+        return None
+    kind = type(value).__name__
+    if value is None or not isinstance(value, (int, float)):
+        return f"returned {kind} ({str(value)[:30]!r}), expected a number"
+    if ret != "f64" and isinstance(value, float):
+        return f"returned the float {value!r} for an integer return type ({ret}); use // or int()"
+    return None
 
 
 def show(kinds, case):
@@ -664,6 +698,8 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--ptr-len", type=int, default=16, help="size of every ptr buffer in bytes (default 16)")
     ap.add_argument("--no-boundary", action="store_true")
+    ap.add_argument("--skip-faulting", action="store_true",
+                    help="skip cases on which the ORIGINAL raises a CPU exception (a division by zero); they are counted in the verdict line")
     ap.add_argument("--max-insns", type=int, default=5_000_000)
     ap.add_argument("--float-tol", type=float, default=0.0)
     ap.add_argument("--show", type=int, default=3, help="how many mismatches to print")
@@ -736,12 +772,15 @@ def main():
         fail("RESULT: SETUP_ERROR\nNo cases to run.")
 
     candidate = Candidate(spec, args.candidate_timeout)
-    bad = []
+    bad, skipped = [], 0
     try:
         for number, case in enumerate(cases):
             try:
                 original = run_original((unicorn, x86_const), img, entry, abi, kinds, args.ret, case, args.max_insns)
             except RuntimeError as e:
+                if args.skip_faulting and "UC_ERR_EXCEPTION" in str(e):
+                    skipped += 1
+                    continue
                 print("RESULT: EMULATION_ERROR")
                 print(f"case {number}: args={show(kinds, case)}: {e}")
                 print(f"HINT: {hint_for(str(e))}")
@@ -760,6 +799,10 @@ def main():
                 bad.append((number, case, original, ("raised", payload)))
                 continue
             result, buffers = payload
+            problem = check_return(args.ret, result)
+            if problem:
+                bad.append((number, case, original, ("returned", problem)))
+                continue
             if not same(original[0], result, args.ret, args.float_tol) or original[1] != buffers:
                 bad.append((number, case, original, (result, buffers)))
     finally:
@@ -772,6 +815,9 @@ def main():
             if cv == "raised":
                 print(f"    candidate raised {cb}")
                 continue
+            if cv == "returned":
+                print(f"    candidate {cb}")
+                continue
             if not same(ov, cv, args.ret, args.float_tol):
                 print(f"    return: original={ov!r} candidate={cv!r}")
             for i, (x, y) in enumerate(zip(ob, cb)):
@@ -780,8 +826,13 @@ def main():
         if len(bad) > args.show:
             print(f"  ... {len(bad) - args.show} more differing cases")
         sys.exit(1)
-    print(f"RESULT: EQUIVALENT_ON {len(cases)} cases (emulated original vs candidate; {n_boundary} boundary, "
+    if skipped == len(cases):
+        print(f"RESULT: EMULATION_ERROR\nthe original faulted on all {skipped} cases, so nothing was compared. HINT: give --cases inside the function's domain.")
+        sys.exit(2)
+    print(f"RESULT: EQUIVALENT_ON {len(cases) - skipped} cases (emulated original vs candidate; {n_boundary} boundary, "
           f"{len(cases) - n_boundary} random or from file; a sample, not a proof)")
+    if skipped:
+        print(f"NOTE: skipped {skipped} case(s) on which the original raised a CPU exception (--skip-faulting).")
     if len(cases) < 20:
         print(f"WARNING: only {len(cases)} cases. Add boundary and random cases before trusting this.")
     sys.exit(0)

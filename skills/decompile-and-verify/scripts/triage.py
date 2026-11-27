@@ -218,7 +218,7 @@ def detect(path):
     """Identify the format. Malformed or truncated headers give a result that says so instead of an exception."""
     try:
         return detect_raw(path)
-    except (struct.error, IndexError, ValueError, OverflowError, EOFError, MemoryError, zipfile.BadZipFile) as e:
+    except Exception as e:                           # hostile or corrupt input must give a result, whatever the parser raises
         with open(path, "rb") as f:
             head = f.read(4)
         label = "ELF" if head == b"\x7fELF" else "PE" if head[:2] == b"MZ" else "ZIP" if head == b"PK\x03\x04" else "file"

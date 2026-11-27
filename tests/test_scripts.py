@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -483,7 +484,8 @@ int calls_puts(int x){ return x + 1; }
     def setUp(self):
         super().setUp()
         (self.tmp / "t.c").write_text(self.SOURCE)
-        subprocess.run(["gcc", "-O2", "-fno-ipa-cp", "-fno-ipa-sra", "-fno-stack-protector", "-o", str(self.tmp / "t"), str(self.tmp / "t.c")], check=True)
+        # -march=x86-64 pins the baseline: GitHub's compiler produced x86-64-v3 code (FMA), which Unicorn cannot execute
+        subprocess.run(["gcc", "-O2", "-march=x86-64", "-fno-ipa-cp", "-fno-ipa-sra", "-fno-stack-protector", "-o", str(self.tmp / "t"), str(self.tmp / "t.c")], check=True)
         nm = subprocess.run(["nm", str(self.tmp / "t")], capture_output=True, text=True).stdout
         self.addr = {parts[2]: "0x" + parts[0] for parts in (line.split() for line in nm.splitlines()) if len(parts) == 3 and parts[1] in "tT"}
         subprocess.run(["strip", str(self.tmp / "t")], check=True)             # the oracle must work on a stripped binary
@@ -1151,12 +1153,51 @@ class VerifyMatchDataAndAsmTests(TempDirCase):
         self.assertIn("RESULT: MATCH (100%", r.stdout, r.stdout)
         self.assertIn("data sections identical", r.stdout)
 
-    def test_func_mode_says_data_was_not_compared_and_data_on_compares_it(self):
-        self.build_target("float f(float x) { return x * 0.2f; }\n")
+    def test_func_mode_compares_the_float_constant_the_function_refers_to(self):
+        self.build_target("float f(float x) { return x * 0.2f; }\nfloat g(float x) { return x * 0.7f; }\n")
+        r = self.match("float f(float x) { return x * 0.2f; }\n", "--func", "f")
+        self.assertIn("RESULT: MATCH (100%", r.stdout, r.stdout)
+        self.assertIn("data referenced by the function is identical (1 item(s))", r.stdout)       # g's different constant is not held against f
         r = self.match("float f(float x) { return x * 0.3f; }\n", "--func", "f")
-        self.assertIn("instructions only: data sections not compared with --func", r.stdout)
-        r = self.match("float f(float x) { return x * 0.3f; }\n", "--func", "f", "--data", "on")
-        self.assertIn("RESULT: NOT_MATCH", r.stdout)
+        self.assertIn("RESULT: NOT_MATCH", r.stdout, r.stdout)
+        self.assertIn("data item 1", r.stdout)
+
+    def test_func_mode_compares_the_string_the_function_refers_to(self):
+        self.build_target('#include <stdio.h>\nint f(void){ puts("hello"); return 1; }\nint g(void){ puts("other"); return 2; }\n')
+        good = self.match('#include <stdio.h>\nint f(void){ puts("hello"); return 1; }\n', "--func", "f")
+        self.assertIn("RESULT: MATCH (100%", good.stdout, good.stdout)                            # was a false NOT_MATCH 99%
+        bad = self.match('#include <stdio.h>\nint f(void){ puts("WORLD"); return 1; }\n', "--func", "f")
+        self.assertIn("RESULT: NOT_MATCH", bad.stdout, bad.stdout)
+        self.assertIn("b'hello\\x00'", bad.stdout)
+        self.assertIn("b'WORLD\\x00'", bad.stdout)
+
+    def test_data_off_skips_the_comparison_and_says_so(self):
+        self.build_target("float f(float x) { return x * 0.2f; }\n")
+        r = self.match("float f(float x) { return x * 0.3f; }\n", "--func", "f", "--data", "off")
+        self.assertIn("RESULT: MATCH", r.stdout)
+        self.assertIn("data not compared (--data off)", r.stdout)
+
+    def test_a_tail_call_to_a_function_the_candidate_only_declares_matches(self):
+        self.build_target("__attribute__((noinline)) int g(int x){ return x * 3 + 1; }\nint f(int x){ return g(x + 1); }\n")
+        r = self.match("int g(int x);\nint f(int x){ return g(x + 1); }\n", "--func", "f")
+        self.assertIn("RESULT: MATCH", r.stdout, r.stdout)                                          # was NOT_MATCH on a placeholder label
+
+    def test_a_tail_call_through_a_relocation_followed_by_another_function_matches(self):
+        self.build_target('#include <stdio.h>\nint f(void){ return puts("hello"); }\nint g(void){ return puts("other"); }\n')
+        r = self.match('#include <stdio.h>\nint f(void){ return puts("hello"); }\n', "--func", "f")
+        self.assertIn("RESULT: MATCH", r.stdout, r.stdout)
+
+    def test_a_call_to_a_different_function_is_still_a_difference(self):
+        self.build_target("extern int h(int);\nint f(int x){ return h(x) + 1; }\n")
+        r = self.match("extern int k(int);\nint f(int x){ return k(x) + 1; }\n")
+        self.assertIn("RESULT: NOT_MATCH", r.stdout, r.stdout)
+
+    def test_an_unbalanced_quote_in_cc_is_a_clean_error(self):
+        self.build_target("int f(int x){ return x + 1; }\n")
+        r = self.match("int f(int x){ return x + 1; }\n", "--cc", 'gcc -O2 "-c')
+        self.assertIn("cannot parse the command line", r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(r.returncode, 2)
 
     def test_every_inline_asm_spelling_is_rejected(self):
         self.build_target("int f(int x){ return x + 1; }\n")
@@ -1641,6 +1682,257 @@ class DocsDoNotContradictThemselvesTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/test.yml").read_text(encoding="utf-8")
         self.assertIn("GhidraExportTests", workflow)
         self.assertRegex(workflow, r"GHIDRA_SHA256: [0-9a-f]{64}")
+
+
+@unittest.skipUnless(HAVE_UNICORN, "needs: pip install unicorn")
+class EmulatedOracleReviewFiveTests(TempDirCase):
+    """Fifth review: faults, signed zero, NaN, wrong return types, stale bytecode, and the instruction sets Unicorn cannot run."""
+
+    DIVIDE = bytes.fromhex("8B442404" "99" "F77C2408" "C3")                  # x86-32: int divide(int a, int b) { return a / b; }
+    NEG64 = bytes.fromhex("66480F7EC0" "480FBAF83F" "66480F6EC0" "C3")       # Win64: double neg(double x): flip the sign bit
+    GUARD64 = bytes.fromhex("660F2EC0" "7B04" "660F57C0" "C3")               # Win64: double guard(double x) { return x == x ? x : 0.0; }
+    FMA64 = bytes.fromhex("C4E2F1A9C2" "C3")                                  # vfmadd213sd xmm0, xmm1, xmm2 ; ret  (FMA3: not implemented)
+
+    def run_oracle(self, code, bits, candidate_source, *extra, args, ret, address=None):
+        (self.tmp / "f.exe").write_bytes(make_pe(code, bits))
+        (self.tmp / "cand.py").write_text(candidate_source)
+        address = address or ("0x401000" if bits == 32 else "0x140001000")
+        return py(SCRIPTS / "verify_emulated.py", "--binary", self.tmp / "f.exe", "--address", address, "--args", args, "--ret", ret,
+                  "--candidate-py", f"{self.tmp / 'cand.py'}:f", *extra)
+
+    # ---- division ----
+    GOOD_DIV = "def f(a, b):\n    q = abs(a) // abs(b)\n    return q if (a < 0) == (b < 0) else -q\n"
+
+    def test_a_division_fault_gets_an_accurate_hint(self):
+        r = self.run_oracle(self.DIVIDE, 32, self.GOOD_DIV, args="i32,i32", ret="i32")
+        self.assertIn("RESULT: EMULATION_ERROR", r.stdout, r.stdout)
+        self.assertIn("UC_ERR_EXCEPTION", r.stdout)
+        self.assertIn("--skip-faulting", r.stdout)
+        self.assertNotIn("Check --abi", r.stdout)
+
+    def test_skip_faulting_compares_the_rest_and_says_how_many_were_skipped(self):
+        r = self.run_oracle(self.DIVIDE, 32, self.GOOD_DIV.replace("abs(a) // abs(b)", "abs(a) // abs(b)"), "--skip-faulting", args="i32,i32", ret="i32")
+        self.assertIn("RESULT: EQUIVALENT_ON", r.stdout, r.stdout)
+        self.assertRegex(r.stdout, r"NOTE: skipped \d+ case\(s\) on which the original raised a CPU exception")
+
+    def test_a_wrong_divide_candidate_is_still_caught_with_skip_faulting(self):
+        r = self.run_oracle(self.DIVIDE, 32, "def f(a, b):\n    return abs(a) // abs(b)\n", "--skip-faulting", args="i32,i32", ret="i32")
+        self.assertIn("RESULT: DIFFERS", r.stdout, r.stdout)
+
+    # ---- signed zero and NaN ----
+    def test_negative_zero_is_not_positive_zero(self):
+        ok = self.run_oracle(self.NEG64, 64, "def f(x):\n    return -x\n", args="f64", ret="f64")
+        self.assertIn("RESULT: EQUIVALENT_ON", ok.stdout, ok.stdout + ok.stderr)
+        r = self.run_oracle(self.NEG64, 64, "def f(x):\n    return 0.0 - x\n", args="f64", ret="f64")
+        self.assertIn("RESULT: DIFFERS", r.stdout, r.stdout)                         # 0.0 - 0.0 is +0.0, the original gives -0.0
+        self.assertIn("-0.0", r.stdout)
+        tolerant = self.run_oracle(self.NEG64, 64, "def f(x):\n    return 0.0 - x\n", "--float-tol", "1e-9", args="f64", ret="f64")
+        self.assertIn("RESULT: EQUIVALENT_ON", tolerant.stdout)                      # with a tolerance the sign of zero is ignored
+
+    def test_a_mutant_that_differs_only_on_nan_is_caught_and_the_correct_one_passes(self):
+        good = self.run_oracle(self.GUARD64, 64, "def f(x):\n    return x if x == x else 0.0\n", args="f64", ret="f64")
+        self.assertIn("RESULT: EQUIVALENT_ON", good.stdout, good.stdout + good.stderr)
+        mutant = self.run_oracle(self.GUARD64, 64, "def f(x):\n    return x\n", args="f64", ret="f64")
+        self.assertIn("RESULT: DIFFERS", mutant.stdout, mutant.stdout)
+        self.assertIn("nan", mutant.stdout)
+
+    # ---- Python candidates that return the wrong thing ----
+    def test_wrong_return_types_are_differences_not_tracebacks(self):
+        add = bytes.fromhex("8B442404" "03442408" "C3")
+        for body, expected in (("return None", "returned NoneType"), ("return [1]", "returned list"), ("return float('nan')", "for an integer return type"),
+                               ("return 'x'", "returned str"), ("return 1.0", "for an integer return type")):
+            r = self.run_oracle(add, 32, f"def f(a, b):\n    {body}\n", args="i32,i32", ret="i32")
+            self.assertIn("RESULT: DIFFERS", r.stdout, (body, r.stdout, r.stderr))
+            self.assertIn(expected, r.stdout, body)
+            self.assertNotIn("Traceback", r.stderr, body)
+        ok = self.run_oracle(add, 32, "def f(a, b):\n    return bool(a + b)\n", "--random", "0", "--no-boundary", "--cases", self.write_cases([[1, 0]]), args="i32,i32", ret="i32")
+        self.assertNotIn("Traceback", ok.stderr)                                       # a bool is an int in Python and is accepted
+
+    def write_cases(self, rows):
+        path = self.tmp / "cases.jsonl"
+        path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        return path
+
+    def test_a_candidate_rewritten_within_a_second_to_the_same_length_is_the_one_that_runs(self):
+        add = bytes.fromhex("8B442404" "03442408" "C3")
+        (self.tmp / "f.exe").write_bytes(make_pe(add, 32))
+        outputs = []
+        for body in ("return 'x'", "return 1.0"):                                      # same length, written back to back
+            (self.tmp / "cand.py").write_text(f"def f(a, b):\n    {body}\n")
+            r = py(SCRIPTS / "verify_emulated.py", "--binary", self.tmp / "f.exe", "--address", "0x401000", "--args", "i32,i32", "--ret", "i32",
+                   "--candidate-py", f"{self.tmp / 'cand.py'}:f", "--random", "1")
+            outputs.append(r.stdout)
+        self.assertIn("returned str", outputs[0])
+        self.assertIn("returned the float", outputs[1])
+
+    def test_a_candidate_can_import_a_helper_that_sits_next_to_it(self):
+        (self.tmp / "helper_mod.py").write_text("def plus(a, b):\n    return a + b\n")
+        r = self.run_oracle(bytes.fromhex("8B442404" "03442408" "C3"), 32, "import helper_mod\n\ndef f(a, b):\n    return helper_mod.plus(a, b)\n", args="i32,i32", ret="i32")
+        self.assertIn("RESULT: EQUIVALENT_ON", r.stdout, r.stdout + r.stderr)
+
+    # ---- instruction sets Unicorn cannot run ----
+    def test_an_unsupported_instruction_family_is_named_in_the_hint(self):
+        r = self.run_oracle(self.FMA64, 64, "def f(a, b):\n    return 0.0\n", args="f64,f64", ret="f64")
+        self.assertIn("RESULT: EMULATION_ERROR", r.stdout, r.stdout)
+        self.assertIn("UC_ERR_INSN_INVALID", r.stdout)
+        for word in ("FMA", "AVX2", "F16C", "-march=x86-64"):
+            self.assertIn(word, r.stdout, word)
+
+
+class VerifyRunQuoteTests(TempDirCase):
+    def test_an_unbalanced_quote_is_a_setup_error(self):
+        (self.tmp / "in").mkdir()
+        (self.tmp / "in" / "a").write_text("1")
+        r = py(SCRIPTS / "verify_run.py", "--original", 'python3 "ok.py', "--rewrite", "python3 ok.py", "--inputs", self.tmp / "in")
+        self.assertIn("RESULT: SETUP_ERROR", r.stdout)
+        self.assertIn("Check the quotes", r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(r.returncode, 2)
+
+
+class TriageFuzzTests(TempDirCase):
+    """Fifth review: a mutation fuzz found a corrupt-zip traceback. Triage must give a result for ANY bytes."""
+
+    def test_a_zip_with_an_unsupported_version_is_reported_not_raised(self):
+        import io
+        import zipfile
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("a.txt", "hello")
+        data = bytearray(buf.getvalue())
+        data[data.find(b"PK\x01\x02") + 6] = 0xFF                                    # "version needed to extract" = 25.5
+        (self.tmp / "bad.zip").write_bytes(bytes(data))
+        r = py(SCRIPTS / "triage.py", self.tmp / "bad.zip")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn("malformed or truncated", r.stdout)
+
+    def test_mutated_files_of_every_format_never_raise(self):
+        import io
+        import random
+        import zipfile
+        module = load_module(SCRIPTS / "triage.py", "triage_fuzz")
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w") as z:
+            z.writestr("a.class", b"\xca\xfe\xba\xbe" + bytes(64))
+            z.writestr("classes.dex", b"dex\n035\0" + bytes(64))
+        (self.tmp / "m.py").write_text("def f(x):\n    return x + 1\n")
+        import py_compile
+        py_compile.compile(str(self.tmp / "m.py"), cfile=str(self.tmp / "m.pyc"), doraise=True)
+        seeds = [make_elf(bytes.fromhex("B807000000C3"), file_len=0x300), make_pe(bytes.fromhex("B807000000C3"), 32), make_pe(bytes.fromhex("C3"), 64),
+                 zbuf.getvalue(), b"\0asm\x01\0\0\0" + bytes(40), b"\xca\xfe\xba\xbe\0\0\0\x34" + bytes(64), (self.tmp / "m.pyc").read_bytes(),
+                 b"\xcf\xfa\xed\xfe" + bytes(80), b"PK\x03\x04" + bytes(40)]
+        rnd = random.Random(20261111)
+        failures = []
+        for number in range(900):
+            data = bytearray(rnd.choice(seeds))
+            for _ in range(rnd.randint(1, 6)):
+                if data:
+                    data[rnd.randrange(len(data))] = rnd.getrandbits(8)
+            if rnd.random() < 0.25:
+                del data[rnd.randrange(len(data) + 1):]                              # truncate
+            path = self.tmp / f"fuzz{number % 7}.bin"
+            path.write_bytes(bytes(data))
+            try:
+                module.detect(str(path))
+            except BaseException as e:                                               # noqa: BLE001 - the point is that nothing escapes
+                failures.append((number, type(e).__name__, str(e)[:60]))
+        self.assertEqual(failures, [])
+
+
+class LedgerRobustnessTests(TempDirCase):
+    """Fifth review: concurrent writers, Excel encodings, delimiters, missing folders and read-only files."""
+
+    HEADER = "address,name,status,oracle,attempts,seconds,notes\n"
+
+    def add(self, ledger, *extra, address="0x1", name="f"):
+        return py(SCRIPTS / "ledger.py", "add", ledger, "--address", address, "--name", name, "--status", "matched", *extra)
+
+    def test_sixteen_simultaneous_adds_keep_all_sixteen_rows(self):
+        ledger = self.tmp / "par.csv"
+        procs = [subprocess.Popen([sys.executable, str(SCRIPTS / "ledger.py"), "add", str(ledger), "--address", f"0x{i:x}", "--name", f"f{i}",
+                                   "--status", "matched"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for i in range(1, 17)]
+        codes = [p.wait() for p in procs]
+        self.assertEqual(codes, [0] * 16)
+        with open(ledger, newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(sorted(int(r["address"], 16) for r in rows), list(range(1, 17)))            # was: 4 of 16
+        self.assertEqual([p.name for p in self.tmp.iterdir() if p.name.endswith(".lock") or p.name.startswith(".ledger-")], [])
+
+    def test_simultaneous_updates_to_one_function_accumulate(self):
+        ledger = self.tmp / "same.csv"
+        procs = [subprocess.Popen([sys.executable, str(SCRIPTS / "ledger.py"), "add", str(ledger), "--address", "0x1", "--name", "f",
+                                   "--status", "matched", "--attempts", "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for _ in range(12)]
+        [p.wait() for p in procs]
+        with open(ledger, newline="", encoding="utf-8") as f:
+            self.assertEqual(list(csv.DictReader(f))[0]["attempts"], "12")
+
+    def test_a_lock_left_by_a_killed_writer_does_not_block_forever(self):
+        ledger = self.tmp / "l.csv"
+        lock = self.tmp / "l.csv.lock"
+        lock.write_text("99999")
+        old = time.time() - 120
+        os.utime(lock, (old, old))
+        r = self.add(ledger)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_utf8_bom_is_accepted_everywhere(self):
+        (self.tmp / "bom.csv").write_bytes(b"\xef\xbb\xbf" + (self.HEADER + "0x10,f,matched,m,1,,\n").encode())
+        self.assertIn("RESULT: LEDGER_OK 1 functions", py(SCRIPTS / "ledger.py", "summary", self.tmp / "bom.csv").stdout)
+        (self.tmp / "t.json").write_text(json.dumps({"file": "x", "kind": "native", "sha256": "0" * 64,
+                                                      "findings": {"secret_like": [], "urls": [], "ips": [], "build_paths": []}}))
+        r = py(ASSESS / "score_exposure.py", "--triage", self.tmp / "t.json", "--ledger", self.tmp / "bom.csv")
+        self.assertIn("attempted functions recovered", r.stdout, r.stdout + r.stderr)
+
+    def test_a_windows_code_page_file_gives_a_clear_message_in_every_tool(self):
+        (self.tmp / "cp.csv").write_bytes((self.HEADER + "0x10,f,matched,m,1,,caf\u00e9\n").encode("cp1252"))
+        (self.tmp / "t.json").write_text(json.dumps({"file": "x", "kind": "native", "sha256": "0" * 64,
+                                                      "findings": {"secret_like": [], "urls": [], "ips": [], "build_paths": []}}))
+        for result in (py(SCRIPTS / "ledger.py", "summary", self.tmp / "cp.csv"), py(SCRIPTS / "ledger.py", "check", self.tmp / "cp.csv"),
+                       self.add(self.tmp / "cp.csv", address="0x20"), py(ASSESS / "score_exposure.py", "--triage", self.tmp / "t.json", "--ledger", self.tmp / "cp.csv")):
+            self.assertIn("not valid UTF-8", result.stdout + result.stderr)
+            self.assertIn("CSV UTF-8", result.stdout + result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_a_semicolon_separated_file_is_named_as_such(self):
+        (self.tmp / "semi.csv").write_text(self.HEADER.replace(",", ";") + "0x10;f;matched;m;1;;\n")
+        r = py(SCRIPTS / "ledger.py", "summary", self.tmp / "semi.csv")
+        self.assertIn("semicolon-separated", r.stdout)
+
+    def test_add_creates_a_missing_folder_and_accepts_an_empty_file(self):
+        r = self.add(self.tmp / "no" / "such" / "l.csv")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((self.tmp / "no" / "such" / "l.csv").is_file())
+        (self.tmp / "empty.csv").write_text("")
+        self.assertEqual(self.add(self.tmp / "empty.csv").returncode, 0)
+
+    def test_hidden_files_in_a_corpus_do_not_make_it_look_changed(self):
+        (self.tmp / "app").write_bytes(b"binary")
+        corpus = self.tmp / "corpus"
+        corpus.mkdir()
+        (corpus / "a").write_text("1")
+        self.add(self.tmp / "l.csv", "--build", self.tmp / "app", "--corpus", corpus)
+        (corpus / ".DS_Store").write_text("")
+        (corpus / ".git").mkdir()
+        (corpus / ".git" / "config").write_text("x")
+        r = py(SCRIPTS / "ledger.py", "check", self.tmp / "l.csv", "--build", self.tmp / "app", "--root", "/")
+        self.assertIn("LEDGER_CURRENT", r.stdout, r.stdout)
+        (corpus / "b").write_text("2")                                                            # a real change is still caught
+        self.assertIn("STALE: corpus", py(SCRIPTS / "ledger.py", "check", self.tmp / "l.csv", "--build", self.tmp / "app", "--root", "/").stdout)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs a non-root POSIX user (root ignores file modes)")
+    def test_a_read_only_ledger_is_not_replaced(self):
+        ledger = self.tmp / "ro.csv"
+        self.add(ledger)
+        ledger.chmod(0o444)
+        try:
+            r = self.add(ledger, address="0x2", name="g")
+        finally:
+            ledger.chmod(0o644)
+        self.assertIn("is read-only", r.stdout)
+        self.assertEqual(r.returncode, 2)
+        with open(ledger, newline="", encoding="utf-8") as f:
+            self.assertEqual(len(list(csv.DictReader(f))), 1)
 
 
 class RepoHygieneTests(unittest.TestCase):

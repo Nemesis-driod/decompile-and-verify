@@ -34,7 +34,10 @@ if hasattr(sys.stdout, "reconfigure"):
 
 def split_command(text):
     """shlex.split that keeps Windows backslash paths intact."""
-    tokens = shlex.split(text, posix=(os.name != "nt"))
+    try:
+        tokens = shlex.split(text, posix=(os.name != "nt"))
+    except ValueError as e:
+        fail(f"RESULT: SETUP_ERROR\ncannot parse the command line {text!r}: {e}. Check the quotes.")
     return [t[1:-1] if os.name == "nt" and len(t) > 1 and t[0] == t[-1] and t[0] in "\"'" else t for t in tokens]
 
 

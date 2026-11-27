@@ -66,7 +66,7 @@ def main():
     done = set()
     if args.ledger:
         try:
-            with open(args.ledger, newline="", encoding="utf-8") as f:
+            with open(args.ledger, newline="", encoding="utf-8-sig") as f:
                 for row in csv.DictReader(f):
                     if row.get("status", "").strip() not in DONE:
                         continue

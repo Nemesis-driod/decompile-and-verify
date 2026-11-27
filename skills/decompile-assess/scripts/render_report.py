@@ -80,8 +80,10 @@ def load_ledger(path):
     if not path:
         return []
     try:
-        with open(path, newline="", encoding="utf-8") as f:
+        with open(path, newline="", encoding="utf-8-sig") as f:
             return list(csv.DictReader(f))
+    except UnicodeDecodeError as e:
+        fail(f"ledger {path} is not valid UTF-8 ({e.reason} at byte {e.start}). Excel's plain CSV format saves in the Windows code page; save the ledger as CSV UTF-8 (or re-save it as UTF-8) and try again.")
     except OSError as e:
         fail(f"cannot read ledger ({path}): {e}")
 

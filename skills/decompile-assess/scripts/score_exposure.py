@@ -18,6 +18,7 @@ flagged as a low sample; with only X measured the index is flagged as not meanin
 """
 import argparse
 import csv
+import io
 import json
 import math
 import re
@@ -89,13 +90,17 @@ def number(value, what, line, path):
 
 def recovery(ledger_path, current_sha=""):
     """Recovery rate from the ledger. Rows verified against a different build are not evidence about this one."""
-    with open(ledger_path, newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        missing = {"address", "name", "status", "attempts"} - set(reader.fieldnames or [])
-        if missing:
-            sys.exit(f"ERROR: ledger {ledger_path} is missing column(s) {sorted(missing)}. "
-                     "Expected: address,name,status,oracle,attempts,seconds,notes")
-        listed = [(n, r) for n, r in enumerate(reader, 2) if r.get("status", "").strip() in ATTEMPTED]
+    try:
+        with open(ledger_path, newline="", encoding="utf-8-sig") as f:
+            text = f.read()
+    except UnicodeDecodeError as e:
+        sys.exit(f"ERROR: ledger {ledger_path} is not valid UTF-8 ({e.reason} at byte {e.start}). Excel's plain CSV format saves in the Windows code page; save the ledger as CSV UTF-8 (or re-save it as UTF-8) and try again.")
+    reader = csv.DictReader(io.StringIO(text, newline=""))
+    missing = {"address", "name", "status", "attempts"} - set(reader.fieldnames or [])
+    if missing:
+        sys.exit(f"ERROR: ledger {ledger_path} is missing column(s) {sorted(missing)}. "
+                 "Expected: address,name,status,oracle,attempts,seconds,notes")
+    listed = [(n, r) for n, r in enumerate(reader, 2) if r.get("status", "").strip() in ATTEMPTED]
     rows, other_build, unpinned = [], 0, 0
     for n, r in listed:
         pinned = (r.get("build_sha256") or "").strip().lower()

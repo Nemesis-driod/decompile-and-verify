@@ -6,7 +6,7 @@ compatibility: Needs a shell and Python 3.9+. Native targets need Ghidra and a J
 metadata:
   author: Nemesis-driod
   homepage: https://github.com/Nemesis-driod/decompile-and-verify
-  version: "0.4.4"
+  version: "0.4.5"
 ---
 
 # Decompile and verify
@@ -72,6 +72,7 @@ A match proves the same machine code and data, not the author's source: differen
 - Say which statements you observed (read from the bytes, or seen when run) and which you inferred. Pin every claim to the build's sha256.
 - Compilers fold and inline. A function that just returns `DAT_x` may be a constant-folded computation; check its callers before concluding.
 - `0.2f` is not `0.2`. Keep float32 constants float32; in a trace comparison, exact equality fails on float32 drift and a small `--tolerance` accepts it.
+- An original built for x86-64-v3 (FMA, AVX2) cannot be emulated by `verify_emulated.py`; the error says so. Rebuild it with `-march=x86-64` if you control the build.
 - `ctypes` and `dlopen` cannot load a PIE executable. Use `verify_emulated.py` for one function, or test the whole program.
 - Ghidra needs a full JDK (21+, with `javac`). With only a JRE it prints a misleading "unsupported java version".
 - Go binaries keep function names in `.gopclntab` after `strip`, so stripping does little for them.
