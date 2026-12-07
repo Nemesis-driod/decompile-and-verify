@@ -2,6 +2,7 @@
 """Export a function inventory and decompiled C for every function, using Ghidra headless (Windows, macOS, Linux).
 
 Usage: ghidra_export.py <binary> <outdir> [--max N] [--no-decompile] [--timeout SECONDS] [--decompile-timeout SECONDS]
+                        [--retry-timeout SECONDS] [--max-retries N]
 Output: <outdir>/functions.csv, summary.txt (written last: the completion marker), decompiled/<addr>_<name>.c, ghidra.log
 A previous export in <outdir> is deleted first, so old files can never be mistaken for this run's output.
 
@@ -81,10 +82,20 @@ def main():
     ap.add_argument("--timeout", type=int, default=600, help="Ghidra analysis timeout in seconds (default 600)")
     ap.add_argument("--decompile-timeout", type=int, default=30,
                     help="seconds Ghidra may spend decompiling ONE function (default 30); functions that exceed it get decompile_status=timeout")
+    ap.add_argument("--retry-timeout", type=int, default=180,
+                    help="seconds given to a SECOND attempt at whichever functions timed out on the first pass, largest first "
+                         "(default 180; 0 disables retrying and restores the old single-pass behavior). "
+                         "A 30-second default was found to misreport real, decompilable functions as timeout on real-world binaries; "
+                         "both confirmed retries in testing succeeded well under 180s")
+    ap.add_argument("--max-retries", type=int, default=5,
+                    help="cap on how many timed-out functions get a retry (default 5), so a binary with many genuine timeouts "
+                         "can't make retrying take unbounded extra time; 0 disables retrying")
     args = ap.parse_args()
 
-    if args.timeout <= 0 or args.max < 0 or not 1 <= args.decompile_timeout <= 3600:
-        fail("RESULT: SETUP_ERROR\n--timeout must be greater than 0, --max cannot be negative, and --decompile-timeout must be 1 to 3600 seconds.")
+    if (args.timeout <= 0 or args.max < 0 or not 1 <= args.decompile_timeout <= 3600
+            or not 0 <= args.retry_timeout <= 3600 or args.max_retries < 0):
+        fail("RESULT: SETUP_ERROR\n--timeout must be greater than 0, --max cannot be negative, --decompile-timeout must be 1 to 3600 seconds, "
+             "--retry-timeout must be 0 to 3600 seconds, and --max-retries cannot be negative.")
     binary = Path(args.binary)
     if not binary.is_file():
         fail(f"RESULT: SETUP_ERROR\nbinary not found: {binary}")
@@ -108,7 +119,8 @@ def main():
     print(f"ghidra_export: analyzing {binary.name} (large files take a while; log: {log_path})")
     command = [str(headless), str(project), "export", "-import", str(binary.resolve()), "-overwrite",
                "-analysisTimeoutPerFile", str(args.timeout), "-scriptPath", str(scripts),
-               "-postScript", "ExportFunctions.java", str(out), str(args.max), "0" if args.no_decompile else "1", str(args.decompile_timeout)]
+               "-postScript", "ExportFunctions.java", str(out), str(args.max), "0" if args.no_decompile else "1", str(args.decompile_timeout),
+               str(args.retry_timeout), str(args.max_retries)]
     try:
         with open(log_path, "wb") as log:
             code = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT).returncode
@@ -138,6 +150,18 @@ def main():
             print("HINT: unsupported format or architecture, a script compile error, a timeout, or too little memory. "
                   "Try --no-decompile first.")
         sys.exit(1)
+
+    decompiled_dir = out / "decompiled"
+    if decompiled_dir.is_dir():
+        # Resolve the subset of Ghidra's UNRECOVERED_JUMPTABLE placeholders that are safely resolvable
+        # (see annotate_resolved_jumps.py) right on the files just written, so this is automatic and
+        # never a separate step a caller has to remember.
+        annotate_script = Path(__file__).resolve().parent / "annotate_resolved_jumps.py"
+        ann = subprocess.run([sys.executable, str(annotate_script), str(decompiled_dir), "--write"],
+                              capture_output=True, text=True)
+        for line in ann.stdout.splitlines():
+            if line.startswith(("placeholders resolved", "placeholders left")):
+                print(line)
 
     print("RESULT: OK")
     if code != 0:

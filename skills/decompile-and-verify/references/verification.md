@@ -92,6 +92,8 @@ It reports the first diverging tick and key. A key that neither trace logged on 
 
 When you can rebuild the whole binary with the original toolchain, compare the rebuilt file's sha256 with the original's. Matching decompilation projects ship this check as their definition of done.
 
+Copying an already-`./configure`d source tree to a new directory and editing a file there can silently do nothing: the generated `Makefile` bakes in an absolute path to the original tree from when `./configure` ran, so `make` keeps compiling the *original* location regardless of which copy you build from. Confirmed directly: a mutation built this way produced a byte-identical binary to the unmutated original, with no error, until the Makefile's own `TOP =` line was checked. Edit the source in place, build, copy the result out, then revert — don't edit a copy.
+
 ## Keeping the oracle honest
 
 - Reject inline assembly and raw data directives (`verify_match.py` does, in every spelling and behind macros; it is a tripwire on the source, not a security boundary).

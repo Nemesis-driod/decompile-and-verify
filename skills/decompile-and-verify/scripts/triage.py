@@ -324,11 +324,19 @@ def main():
                 "build_paths": sorted(set(BUILD_PATH_RE.findall(blob)))[:10], "secret_like": []}
     seen = set()
     for kind, rx in SECRET_PATTERNS:
-        for m in rx.finditer(blob):
-            key = (kind, m.group(0))
-            if key not in seen:
-                seen.add(key)
-                findings["secret_like"].append({"type": kind, "redacted": redact(m.group(0), kind)})
+        # Scanned per extracted string, not against the newline-joined blob: matching against the
+        # blob let a pattern's \s* bridge across the join separator and treat an unrelated NEXT
+        # string's content as if it were "the assigned value" -- e.g. "Password: " (a prompt label,
+        # ending its own string there) immediately followed by an unrelated "Password for user %s: "
+        # was misread as "Password: Password..." (a value), a false positive on nearly any interactive
+        # tool with a password prompt. A single extracted string can never itself contain the join
+        # separator, so scanning per-string closes this off structurally rather than special-casing it.
+        for s in strings:
+            for m in rx.finditer(s):
+                key = (kind, m.group(0))
+                if key not in seen:
+                    seen.add(key)
+                    findings["secret_like"].append({"type": kind, "redacted": redact(m.group(0), kind)})
 
     result = {"file": os.path.basename(args.file), "sha256": sha.hexdigest(), "size_bytes": size, **info,
               "scanned_bytes": len(data), "scan_truncated": scan_truncated,

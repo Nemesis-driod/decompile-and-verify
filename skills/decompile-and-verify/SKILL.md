@@ -6,7 +6,7 @@ compatibility: Needs a shell and Python 3.9+. Native targets need Ghidra and a J
 metadata:
   author: Nemesis-driod
   homepage: https://github.com/Nemesis-driod/decompile-and-verify
-  version: "0.4.5"
+  version: "0.5.0"
 ---
 
 # Decompile and verify
@@ -76,6 +76,9 @@ A match proves the same machine code and data, not the author's source: differen
 - `ctypes` and `dlopen` cannot load a PIE executable. Use `verify_emulated.py` for one function, or test the whole program.
 - Ghidra needs a full JDK (21+, with `javac`). With only a JRE it prints a misleading "unsupported java version".
 - Go binaries keep function names in `.gopclntab` after `strip`, so stripping does little for them.
+- Heavy C++ virtual dispatch produces a cluster of related decompiler warnings a plain-C binary never shows: "Could not recover jumptable... Treating indirect jump as call" on a real vtable call, and "Unable to read bytes"/"unable to resolve constructor" nearby. Confirmed on a real 9,504-function C++ binary with zero such warnings on an equivalent plain-C one; not a sign of a corrupt export.
+- Delphi/Borland binaries show `UNRECOVERED_JUMPTABLE` in roughly 1 in 6 functions (confirmed: 2,537 of 14,124 on a real binary) — almost always a `try`/`finally` cleanup's single-target indirect jump, which Ghidra's switch analyzer isn't built to recognize. `ghidra_export.py` now resolves and annotates the subset it can (a bare address, or a reference to a symbol Ghidra already named there) automatically; a stack-relative address or a copied-variable target is a different shape it does not guess at, and stays as Ghidra left it.
+- A large binary's Ghidra analysis can run past a sandboxed environment's own command-time limit (confirmed: ~190 seconds just for analysis on a 9,504-function binary, before any per-function decompile). `nohup cmd &` alone does not survive past that wall in such an environment; `setsid nohup cmd < /dev/null > log 2>&1 &`, then polling the log, does.
 - A timeout is not behaviour: when both programs time out, `verify_run.py` says INCONCLUSIVE, not equivalent. It compares exit status and stdout only. A candidate can crash or hang; `verify_emulated.py` runs it in its own process and reports CANDIDATE_CRASH or CANDIDATE_TIMEOUT.
 - Static first. Running an unknown binary executes its code; use a throwaway VM or container if you must run it. `verify_run.py` runs both programs you give it; `verify_emulated.py` does not run the binary natively.
 - `decompile_status=ok` in `functions.csv` means Ghidra returned C, not that the C is right.

@@ -1,8 +1,16 @@
 // ExportFunctions.java - Ghidra headless post-script. Plain Java, so it runs on any Ghidra with a JDK
 // and needs no Python bridge (Jython vs PyGhidra differs between Ghidra versions).
-// Args: <outdir> [maxFunctions (0 = all)] [decompile 1|0] [timeoutSecondsPerFunction]
+// Args: <outdir> [maxFunctions (0 = all)] [decompile 1|0] [timeoutSecondsPerFunction] [retryTimeoutSeconds] [maxRetries]
 // Writes: <outdir>/functions.csv, <outdir>/decompiled/<addr>_<name>.c and, LAST, <outdir>/summary.txt.
 // summary.txt is the completion marker: if it is missing, the export did not finish.
+//
+// 0.5.0: real-world testing found the single largest function in a binary -- exactly the one most
+// worth reading -- reported "timeout" at the 30-second default even though it decompiles correctly
+// given more time (confirmed directly: 157s and 36s on two real binaries, both well-formed C). Rather
+// than silently under-report real, decompilable functions, a second pass retries whichever functions
+// timed out on the first pass, largest first, with a longer budget -- bounded by maxRetries so a
+// pathological binary with many genuine timeouts can't make one export run indefinitely. retryTimeoutSeconds=0
+// (or maxRetries=0) disables this and restores the old, strictly single-pass behavior.
 //@category Decompile
 
 import ghidra.app.decompiler.DecompInterface;
@@ -16,6 +24,10 @@ import ghidra.program.model.symbol.SourceType;
 import java.io.File;
 import java.io.PrintWriter;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -36,6 +48,8 @@ public class ExportFunctions extends GhidraScript {
         int maxFunctions = args.length > 1 ? Integer.parseInt(args[1]) : 0;
         boolean wantDecompile = args.length < 3 || !args[2].equals("0");
         int timeoutSec = args.length > 3 ? Integer.parseInt(args[3]) : 30;
+        int retryTimeoutSec = args.length > 4 ? Integer.parseInt(args[4]) : 180;
+        int maxRetries = args.length > 5 ? Integer.parseInt(args[5]) : 5;
 
         File decompiledDir = new File(outDir, "decompiled");
         if (!decompiledDir.exists() && !decompiledDir.mkdirs()) {
@@ -53,63 +67,71 @@ public class ExportFunctions extends GhidraScript {
         }
 
         int total = 0, named = 0, okCount = 0, failCount = 0;
+        List<Row> rows = new ArrayList<>();
+        FunctionIterator it = currentProgram.getFunctionManager().getFunctions(true);
+        while (it.hasNext() && !monitor.isCancelled()) {
+            Function f = it.next();
+            if (maxFunctions > 0 && total >= maxFunctions) break;
+            total++;
+
+            Row row = new Row();
+            row.function = f;
+            row.isNamed = f.getSymbol().getSource() != SourceType.DEFAULT;
+            if (row.isNamed) named++;
+
+            int instructions = 0, branches = 0, calls = 0, jumps = 0;
+            InstructionIterator ii = currentProgram.getListing().getInstructions(f.getBody(), true);
+            while (ii.hasNext()) {
+                Instruction ins = ii.next();
+                instructions++;
+                if (ins.getFlowType().isCall()) {
+                    calls++;
+                } else if (ins.getFlowType().isJump()) {
+                    if (ins.getFlowType().isConditional()) branches++; else jumps++;
+                }
+            }
+            row.instructions = instructions;
+            row.branches = branches;
+            row.calls = calls;
+            row.jumps = jumps;
+
+            if (decomp != null) {
+                decompileInto(row, decomp, timeoutSec, outDir);
+                if (row.status.equals("ok")) okCount++; else failCount++;
+            } else {
+                row.status = "skipped";
+            }
+            rows.add(row);
+        }
+
+        // Second pass: whichever functions timed out, largest first, get one retry with a longer
+        // budget -- bounded by maxRetries so a binary with many genuine timeouts can't make this
+        // run indefinitely. A function that times out even on the big budget keeps its "timeout"
+        // status and is reported as such, same as before this existed.
+        if (decomp != null && retryTimeoutSec > 0 && maxRetries > 0) {
+            List<Row> timedOut = new ArrayList<>();
+            for (Row r : rows) {
+                if (r.status.equals("timeout")) timedOut.add(r);
+            }
+            timedOut.sort(Comparator.comparingInt((Row r) -> r.instructions).reversed());
+            int retried = 0;
+            for (Row r : timedOut) {
+                if (retried >= maxRetries || monitor.isCancelled()) break;
+                retried++;
+                failCount--;                                    // provisionally undo the first-pass failure count
+                decompileInto(r, decomp, retryTimeoutSec, outDir);
+                if (r.status.equals("ok")) okCount++; else failCount++;
+            }
+        }
+
         try (PrintWriter csv = new PrintWriter(new File(outDir, "functions.csv"), "UTF-8")) {
             csv.println("address,name,named,size_bytes,instructions,branches,calls,jumps,is_thunk,"
                     + "decompile_status,c_lines,gotos,autovars,c_file");
-            FunctionIterator it = currentProgram.getFunctionManager().getFunctions(true);
-            while (it.hasNext() && !monitor.isCancelled()) {
-                Function f = it.next();
-                if (maxFunctions > 0 && total >= maxFunctions) break;
-                total++;
-
-                boolean isNamed = f.getSymbol().getSource() != SourceType.DEFAULT;
-                if (isNamed) named++;
-
-                int instructions = 0, branches = 0, calls = 0, jumps = 0;
-                InstructionIterator ii = currentProgram.getListing().getInstructions(f.getBody(), true);
-                while (ii.hasNext()) {
-                    Instruction ins = ii.next();
-                    instructions++;
-                    if (ins.getFlowType().isCall()) {
-                        calls++;
-                    } else if (ins.getFlowType().isJump()) {
-                        if (ins.getFlowType().isConditional()) branches++; else jumps++;
-                    }
-                }
-
-                String status = "skipped";
-                String cFile = "";
-                int cLines = 0, gotos = 0, autoVars = 0;
-                if (decomp != null) {
-                    DecompileResults res = decomp.decompileFunction(f, timeoutSec, monitor);
-                    if (res != null && res.decompileCompleted() && res.getDecompiledFunction() != null) {
-                        String c = res.getDecompiledFunction().getC();
-                        status = "ok";
-                        okCount++;
-                        cLines = c.split("\r?\n", -1).length;
-                        gotos = count(GOTO, c);
-                        autoVars = count(AUTO_VAR, c);
-                        cFile = "decompiled/" + f.getEntryPoint().toString() + "_" + safeFileName(f.getName()) + ".c";
-                        try {
-                            Files.writeString(new File(outDir, cFile).toPath(), c);
-                        } catch (java.io.IOException e) {
-                            // one function's file must never abort the whole export
-                            printerr("ExportFunctions: cannot write " + cFile + ": " + e.getMessage());
-                            cFile = "";
-                            status = "write_failed";
-                            okCount--;
-                            failCount++;
-                        }
-                    } else {
-                        status = (res != null && res.isTimedOut()) ? "timeout" : "failed";
-                        failCount++;
-                    }
-                }
-
-                csv.println(field(f.getEntryPoint().toString()) + "," + quote(f.getName()) + ","
-                        + isNamed + "," + f.getBody().getNumAddresses() + "," + instructions + ","
-                        + branches + "," + calls + "," + jumps + "," + f.isThunk() + ","
-                        + field(status) + "," + cLines + "," + gotos + "," + autoVars + "," + field(cFile));
+            for (Row r : rows) {
+                csv.println(field(r.function.getEntryPoint().toString()) + "," + quote(r.function.getName()) + ","
+                        + r.isNamed + "," + r.function.getBody().getNumAddresses() + "," + r.instructions + ","
+                        + r.branches + "," + r.calls + "," + r.jumps + "," + r.function.isThunk() + ","
+                        + field(r.status) + "," + r.cLines + "," + r.gotos + "," + r.autoVars + "," + field(r.cFile));
             }
         }
 
@@ -128,6 +150,40 @@ public class ExportFunctions extends GhidraScript {
         }
         println("ExportFunctions: " + total + " functions, " + named + " named, " + okCount + " decompiled, "
                 + failCount + " failed -> " + outDir);
+    }
+
+    /** Mutable per-function record: built in the first pass, possibly updated by a retry in the second. */
+    private static class Row {
+        Function function;
+        boolean isNamed;
+        int instructions, branches, calls, jumps;
+        String status = "skipped";
+        String cFile = "";
+        int cLines = 0, gotos = 0, autoVars = 0;
+    }
+
+    /** Attempts one decompile of row.function with the given budget, filling in row's result fields. */
+    private void decompileInto(Row row, DecompInterface decomp, int timeoutSec, File outDir) {
+        Function f = row.function;
+        DecompileResults res = decomp.decompileFunction(f, timeoutSec, monitor);
+        if (res != null && res.decompileCompleted() && res.getDecompiledFunction() != null) {
+            String c = res.getDecompiledFunction().getC();
+            row.cLines = c.split("\r?\n", -1).length;
+            row.gotos = count(GOTO, c);
+            row.autoVars = count(AUTO_VAR, c);
+            row.cFile = "decompiled/" + f.getEntryPoint().toString() + "_" + safeFileName(f.getName()) + ".c";
+            try {
+                Files.writeString(new File(outDir, row.cFile).toPath(), c);
+                row.status = "ok";
+            } catch (java.io.IOException e) {
+                // one function's file must never abort the whole export
+                printerr("ExportFunctions: cannot write " + row.cFile + ": " + e.getMessage());
+                row.cFile = "";
+                row.status = "write_failed";
+            }
+        } else {
+            row.status = (res != null && res.isTimedOut()) ? "timeout" : "failed";
+        }
     }
 
     /** A file-name-safe version of a function name, short enough for any file system (255 bytes is the usual limit). */

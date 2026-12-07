@@ -19,8 +19,34 @@ import signal
 import sys
 
 CRT_NAMES = {"_start", "_init", "_fini", "entry", "frame_dummy", "register_tm_clones", "deregister_tm_clones",
-             "__do_global_dtors_aux", "_dl_relocate_static_pie", "__libc_csu_init", "__libc_csu_fini"}
+             "__do_global_dtors_aux", "_dl_relocate_static_pie", "__libc_csu_init", "__libc_csu_fini",
+             # MSVC/UCRT startup, security and exception-handling internals. At small scale these were obviously
+             # noise and easy to ignore by eye; at real-world scale (thousands of functions) they are
+             # indistinguishable from application code in a plain "named" column -- confirmed on a real
+             # 9,504-function binary, where ~150 of 272 named functions were exactly these, not app code.
+             "mainCRTStartup", "WinMainCRTStartup", "__tmainCRTStartup", "_DllMainCRTStartup",
+             "__scrt_common_main", "__scrt_common_main_seh", "__scrt_acquire_startup_lock",
+             "__scrt_release_startup_lock", "__scrt_initialize_crt", "__scrt_uninitialize_crt",
+             "__scrt_dllmain_crt_thread_attach", "__scrt_dllmain_crt_thread_detach",
+             "__scrt_dllmain_exception_filter", "__scrt_initialize_onexit_table",
+             "__security_init_cookie", "__security_check_cookie", "__report_gsfailure",
+             "_onexit", "atexit", "__dllonexit", "_initterm", "_initterm_e",
+             "_execute_onexit_table", "_initialize_onexit_table", "_register_onexit_function",
+             "FrameUnwindToEmptyState", "ExFilterRethrowFH4", "GetHandlerSearchState",
+             "GetUnwindTryBlock", "SetUnwindTryBlock", "_CallSettingFrame", "_CallSettingFrameEncoded",
+             "_CreateFrameInfo", "_Calculate_growth", "_Getcoll", "_Getwctype",
+             "Get_STL_host_status", "_Deletegloballocale", "_FindPESection",
+             "convert_hexadecimal_string_to_floating_type_common", "write_string"}
 CRT_PATTERN = re.compile(r"^_(DT_)?(INIT|FINI)(_\d+)?$")  # loader stubs Ghidra names _DT_INIT, _FINI_0, ...
+# Ghidra's OWN synthetic naming for three specific, never-application-code situations: an ambiguous
+# Function-ID match ("FID_conflict:realname"), a delay-import thunk ("DelayLoad_RealImportName", seen
+# pervasively on a real Delphi/Borland binary: 70 of 74 "named" functions were exactly this), and a
+# compiler-generated lambda closure, either as the enclosing type ("<lambda_1>::operator()") or as a
+# template argument of a generic call operator ("operator()<<lambda_a1b2...>,...>", seen on the same
+# real MSVC binary as the UCRT names above) -- neither shape is ever something a developer named by hand.
+# common_fsopen<char>/<wchar_t>, common_sopen_dispatch<> etc: templated UCRT internal helpers, also
+# confirmed on the same real binary -- the template arguments vary, the function itself never does.
+LIBRARY_PATTERN = re.compile(r"^(FID_conflict:|DelayLoad_|common_fsopen<|common_sopen_dispatch<)|<lambda_[0-9a-f]+>")
 WEIGHTS = {"instructions": 1, "branches": 3, "calls": 2, "jumps": 2}
 DONE = {"matched", "equivalent-tested", "skipped"}
 
@@ -91,7 +117,8 @@ def main():
     try:
         with open(args.functions_csv, newline="", encoding="utf-8") as f:
             for r in csv.DictReader(f):
-                if r["is_thunk"] == "true" or r["name"] in CRT_NAMES or CRT_PATTERN.match(r["name"]):
+                if (r["is_thunk"] == "true" or r["name"] in CRT_NAMES or CRT_PATTERN.match(r["name"])
+                        or LIBRARY_PATTERN.search(r["name"])):
                     continue
                 if args.unnamed_only and r["named"] == "true":
                     continue

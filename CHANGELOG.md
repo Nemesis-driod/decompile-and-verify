@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.5.0
+
+A different kind of round from the patch releases before it. this one came from deliberately pointing the skill at real, independently-verified software across
+several languages and runtimes (native C, C++, Delphi, and .NET; genuine open-source targets,  Every finding was
+reproduced against the real binary before being fixed, consistent with every prior round.
+
+- `triage.py`: the `credential-assignment` secret scanner matched across the boundary between two
+  genuinely unrelated extracted strings — a prompt label like `"Password: "` (ending its own string
+  there) immediately followed by a different string that happened to start with "Password" was
+  misread as an assigned value. Confirmed independently on three real, unrelated binaries (PostgreSQL's
+  `psql`, and Unity's engine runtime twice). Now scanned per extracted string, which closes this off
+  structurally rather than special-casing the specific bytes that happened to trigger it.
+- `rank_functions.py`: "named" stopped being a useful signal at real-world scale. On a real
+  9,504-function C++ binary, roughly 150 of 272 "named" functions were statically-linked Microsoft
+  UCRT/STL internals and C++ exception-handling runtime plumbing, not application code; on a real
+  Delphi binary, the equivalent noise was import-thunk and RTL-startup symbols. Extended the existing
+  CRT-noise filter (previously ELF/GCC-only) with the MSVC/UCRT and Delphi/Borland equivalents,
+  confirmed against both real binaries: 41 fewer rows in the ranked worklist on the C++ binary, with
+  every genuine application/library function (checked directly) still present.
+- `ghidra_export.py`: the default 30-second per-function decompile timeout misreported real,
+  decompilable functions as `timeout`. The single largest function in two different real binaries
+  (11,304 and 8,465 instructions) each decompiled correctly given more time — 157 and 36 seconds —
+  but were reported as failures under the old default. A second pass now automatically retries
+  whichever functions timed out, largest first, with a longer budget (180s default), capped at 5
+  retries so a binary with many genuine timeouts can't make one export run unbounded. Confirmed on the
+  real binary this was found on: 0 decompile failures with the new default, reproducibly `timeout`
+  again with retrying explicitly disabled.
+- `ghidra_export.py`, new `annotate_resolved_jumps.py`: Ghidra's `UNRECOVERED_JUMPTABLE` placeholder
+  showed up in roughly 1 in 6 functions on a real Delphi binary (2,537 of 14,124) — reading several
+  directly, almost always a `try`/`finally` cleanup's single fixed-target indirect jump, which
+  Ghidra's switch-table analyzer isn't built to recognize as such. Now automatically resolved and
+  annotated with the real target address, for the two confirmed-safe forms (a bare address, or a
+  reference to a symbol Ghidra already named at that exact address) — a character count across the
+  real binary found these cover 57.7% of all occurrences. A stack-relative address or a value copied
+  from another variable is a different, not safely resolvable shape and is deliberately left exactly
+  as Ghidra produced it rather than guessed at.
+- Documentation: three real, reproduced operating notes added  —
+  the decompiler-warning cluster heavy C++ virtual dispatch produces (and that it isn't a sign of a
+  bad export), the `setsid nohup ... &` pattern needed for a large binary's analysis to survive a
+  sandboxed environment's own command-time limit, and the out-of-tree build trap where an
+  already-`./configure`d tree's Makefile keeps compiling the *original* location regardless of which
+  copy you edit.
+- 10 net new tests (216 in total), including real-binary checks that only run where the specific
+  binary that motivated the fix is present, so the suite still passes everywhere else.
+
 ## 0.4.5
 
 Fixed. A red build on GitHub's Linux runner, and a fifth review that re-tested the earlier fixes (some were only partly fixed) and added new findings. Each item was reproduced before it was fixed.

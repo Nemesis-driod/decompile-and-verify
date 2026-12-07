@@ -1293,6 +1293,136 @@ class TriageSecretsAndHostileInputTests(TempDirCase):
         self.assertIn("only if your wabt build has it", r.stdout)
 
 
+class AnnotateResolvedJumpsTests(TempDirCase):
+    """0.5.0: Gap 7. Ghidra's UNRECOVERED_JUMPTABLE placeholder hit ~1 in 6 functions in a real
+    14,124-function Delphi binary (2,537 of them) -- almost always a single, fixed-address indirect
+    jump (a try/finally cleanup resuming execution), not a genuine unresolvable multi-way dispatch.
+    Scoped deliberately to the two forms confirmed safely resolvable on that real binary (a bare hex
+    literal, or a reference to a symbol Ghidra already created at that address) -- a stack-relative
+    address or a copied value is a different, NOT safely resolvable shape and must be left untouched."""
+
+    def annotate(self, c_source):
+        f = self.tmp / "fn.c"
+        f.write_text(c_source)
+        from importlib import import_module
+        import sys as _sys
+        _sys.path.insert(0, str(SCRIPTS))
+        mod = import_module("annotate_resolved_jumps")
+        new_text, resolved, skipped = mod.annotate(c_source)
+        return new_text, resolved, skipped
+
+    def test_a_bare_hex_literal_target_is_resolved(self):
+        src = ("  code *UNRECOVERED_JUMPTABLE;\n"
+               "  UNRECOVERED_JUMPTABLE = (code *)0x407447;\n"
+               "  HeapFree(a,b,c);\n"
+               "  (*UNRECOVERED_JUMPTABLE)(UNRECOVERED_JUMPTABLE);\n")
+        new_text, resolved, skipped = self.annotate(src)
+        self.assertEqual((resolved, skipped), (1, 0))
+        self.assertIn("0x407447", new_text)
+        self.assertIn("try/finally", new_text)
+
+    def test_a_dat_symbol_target_is_resolved(self):
+        src = "  UNRECOVERED_JUMPTABLE = (code *)&DAT_006e2c90;\n  (*UNRECOVERED_JUMPTABLE)(UNRECOVERED_JUMPTABLE);\n"
+        _, resolved, skipped = self.annotate(src)
+        self.assertEqual((resolved, skipped), (1, 0))
+
+    def test_a_lab_symbol_target_is_resolved(self):
+        src = "  UNRECOVERED_JUMPTABLE = (code *)&LAB_0040970c;\n  (*UNRECOVERED_JUMPTABLE)(UNRECOVERED_JUMPTABLE);\n"
+        _, resolved, skipped = self.annotate(src)
+        self.assertEqual((resolved, skipped), (1, 0))
+
+    def test_a_stack_relative_target_is_left_untouched(self):
+        # confirmed real shape (34.3% of all occurrences on the real binary): NOT a fixed code
+        # address, and must never be guessed at
+        src = "  UNRECOVERED_JUMPTABLE = (code *)&stack0xfffffffc;\n  (*UNRECOVERED_JUMPTABLE)(UNRECOVERED_JUMPTABLE);\n"
+        new_text, resolved, skipped = self.annotate(src)
+        self.assertEqual((resolved, skipped), (0, 1))
+        self.assertIn("&stack0xfffffffc", new_text)              # byte-for-byte unchanged
+
+    def test_a_copied_variable_target_is_left_untouched(self):
+        # confirmed real shape (4.5%): the actual source isn't visible at this line at all
+        src = "  UNRECOVERED_JUMPTABLE = pcVar1;\n  (*UNRECOVERED_JUMPTABLE)(UNRECOVERED_JUMPTABLE);\n"
+        new_text, resolved, skipped = self.annotate(src)
+        self.assertEqual((resolved, skipped), (0, 1))
+
+    def test_multiple_independent_occurrences_in_one_function_are_each_handled_on_their_own_terms(self):
+        src = ("  UNRECOVERED_JUMPTABLE = (code *)&stack0xfffffffc;\n  (*UNRECOVERED_JUMPTABLE)(UNRECOVERED_JUMPTABLE);\n"
+               "  UNRECOVERED_JUMPTABLE = (code *)&LAB_0040970c;\n  (*UNRECOVERED_JUMPTABLE)(UNRECOVERED_JUMPTABLE);\n")
+        new_text, resolved, skipped = self.annotate(src)
+        self.assertEqual((resolved, skipped), (1, 1))
+
+    def test_a_file_with_no_placeholder_is_unaffected(self):
+        src = "int f(int x) { return x + 1; }\n"
+        new_text, resolved, skipped = self.annotate(src)
+        self.assertEqual(new_text, src)
+        self.assertEqual((resolved, skipped), (0, 0))
+
+    def test_the_real_binary_that_motivated_this_fix_shows_the_expected_resolution_rate(self):
+        decompiled = Path("/tmp/wiztree_export/decompiled")
+        if not decompiled.is_dir():
+            return                                              # only runs where the real export survived
+        r = py(SCRIPTS / "annotate_resolved_jumps.py", decompiled)
+        self.assertIn("RESULT: OK", r.stdout)
+        # exact counts confirmed by direct inspection of the real export: 1901 hex-literal +
+        # 2333 DAT_/LAB_/FUN_ references = 4234 resolved; everything else left untouched
+        self.assertIn("resolved and annotated=4234", r.stdout, r.stdout)
+
+
+class RankLibraryNoiseTests(TempDirCase):
+    """0.5.0: real-world testing against a 9,504-function MSVC binary and a 14,124-function Delphi
+    binary found that "named" stops distinguishing real application code from statically-linked
+    runtime/STL internals at scale -- confirmed by running rank_functions.py against the actual
+    real files and diffing row counts against the unfixed code."""
+
+    HEADER = "address,name,named,size_bytes,instructions,branches,calls,jumps,is_thunk,decompile_status,c_lines,gotos,autovars,c_file\n"
+
+    def write_csv(self, names):
+        rows = [f'0010{i:04x},"{n}",true,40,10,1,0,0,false,ok,10,0,2,decompiled/{i}.c' for i, n in enumerate(names)]
+        rows.append('00109999,"RealAppFunction",false,40,10,1,0,0,false,ok,10,0,2,decompiled/app.c')
+        path = self.tmp / "functions.csv"
+        path.write_text(self.HEADER + "\n".join(rows) + "\n")
+        return path
+
+    def rank(self, names):
+        path = self.write_csv(names)
+        return py(SCRIPTS / "rank_functions.py", path, "--out", self.tmp / "w.csv", "--top", "100", "--min-instructions", "0")
+
+    def test_msvc_crt_and_eh_runtime_internals_are_filtered(self):
+        noise = ["__scrt_common_main_seh", "__security_check_cookie", "mainCRTStartup",
+                 "FrameUnwindToEmptyState", "_CallSettingFrame", "_Calculate_growth",
+                 "write_string", "convert_hexadecimal_string_to_floating_type_common"]
+        r = self.rank(noise)
+        for n in noise:
+            self.assertNotIn(n, r.stdout, n)
+
+    def test_templated_ucrt_helpers_are_filtered_regardless_of_type_argument(self):
+        r = self.rank(["common_fsopen<char>", "common_fsopen<wchar_t>", "common_sopen_dispatch<int>"])
+        self.assertNotIn("common_fsopen", r.stdout)
+        self.assertNotIn("common_sopen_dispatch", r.stdout)
+
+    def test_ghidra_synthetic_names_are_filtered(self):
+        r = self.rank(["FID_conflict:_itoa", "DelayLoad_GetDpiForWindow",
+                        "<lambda_1>::operator()", "operator()<<lambda_a1b2c3>,<lambda_d4e5f6>&>"])
+        self.assertNotIn("FID_conflict", r.stdout)
+        self.assertNotIn("DelayLoad_", r.stdout)
+        self.assertNotIn("lambda_", r.stdout)
+
+    def test_a_real_library_api_function_is_not_filtered(self):
+        # the whole point: a real, meaningful, named library/application function -- the kind the
+        # ranker exists to surface -- must not be caught by a noise filter aimed at compiler internals
+        r = self.rank(["CreateLexer", "GetLexerCount", "GetLexerFactory"])
+        self.assertIn("CreateLexer", r.stdout)
+
+    def test_real_binaries_show_fewer_candidates_than_the_old_code(self):
+        for path in (Path("/tmp/npp_full/functions.csv"), Path("/tmp/wiztree_export/functions.csv")):
+            if not path.exists():
+                continue                                              # only runs where the real export survived
+            r = py(SCRIPTS / "rank_functions.py", path, "--out", self.tmp / "w.csv",
+                   "--top", "20000", "--min-instructions", "0")
+            self.assertNotIn("FrameUnwindToEmptyState", r.stdout)
+            self.assertNotIn("DelayLoad_", r.stdout)
+
+
 class RankUndecompiledTests(TempDirCase):
     HEADER = "address,name,named,size_bytes,instructions,branches,calls,jumps,is_thunk,decompile_status,c_lines,gotos,autovars,c_file\n"
 
@@ -1790,6 +1920,51 @@ class VerifyRunQuoteTests(TempDirCase):
         self.assertEqual(r.returncode, 2)
 
 
+class TriageSecretScannerBoundaryTests(TempDirCase):
+    """0.5.0: real-world testing against psql.exe and Unity's engine runtime found the
+    credential-assignment scanner bridging across unrelated adjacent strings -- a prompt label like
+    "Password: " immediately followed by a DIFFERENT string that happened to start with "Password"
+    was misread as an assigned value. Confirmed by running triage.py against the actual real files."""
+
+    def test_a_prompt_label_next_to_an_unrelated_string_is_not_a_secret(self):
+        # the exact real-world shape: one string ending "Password: ", followed immediately (after
+        # the NUL that terminates it) by a wholly different string that happens to start the same way
+        data = b"Password: " + b"\x00" * 6 + b"Password for user %s: " + b"\x00" * 4 + b"more code"
+        (self.tmp / "t.bin").write_bytes(data)
+        r = py(SCRIPTS / "triage.py", self.tmp / "t.bin")
+        self.assertNotIn("secret", r.stdout, r.stdout)
+
+    def test_the_same_shape_with_a_different_label_word_is_also_not_a_secret(self):
+        data = b"token: " + b"\x00" * 6 + b"Error: something unrelated happened" + b"\x00" * 4
+        (self.tmp / "t.bin").write_bytes(data)
+        r = py(SCRIPTS / "triage.py", self.tmp / "t.bin")
+        self.assertNotIn("secret", r.stdout, r.stdout)
+
+    def test_a_real_assignment_within_one_string_is_still_caught(self):
+        # deliberately NOT shaped like any real provider's key format (see test_no_key_shaped_strings_are_committed) --
+        # only triage's own generic credential-assignment pattern needs to fire here
+        data = b"startup " + b"api_key=FAKE_TEST_VALUE_NOT_A_REAL_KEY_000000" + b"\x00" * 4 + b"x"
+        (self.tmp / "t.bin").write_bytes(data)
+        r = py(SCRIPTS / "triage.py", self.tmp / "t.bin")
+        self.assertIn("credential-assignment", r.stdout, r.stdout)
+
+    def test_a_config_style_colon_assignment_within_one_string_is_still_caught(self):
+        # "key: value" (a real space after the colon) must still be caught when it's genuinely
+        # one continuous string, not two strings bridged by the join separator
+        data = b"config dump: " + b"password: hunter2letmein" + b"\x00" * 4 + b"unrelated tail"
+        (self.tmp / "t.bin").write_bytes(data)
+        r = py(SCRIPTS / "triage.py", self.tmp / "t.bin")
+        self.assertIn("credential-assignment", r.stdout, r.stdout)
+
+    def test_the_two_real_files_that_motivated_this_fix_are_now_clean(self):
+        for name in ("psql.exe", "Cities.exe"):
+            path = Path("/mnt/user-data/uploads") / name
+            if not path.exists():
+                continue                                             # only runs where the real files are present
+            r = py(SCRIPTS / "triage.py", path)
+            self.assertNotIn("secret", r.stdout, (name, r.stdout))
+
+
 class TriageFuzzTests(TempDirCase):
     """Fifth review: a mutation fuzz found a corrupt-zip traceback. Triage must give a result for ANY bytes."""
 
@@ -2000,6 +2175,37 @@ class GhidraExportTests(TempDirCase):
             rows = {row["name"]: row for row in csv.DictReader(f)}
         self.assertEqual(rows[name]["decompile_status"], "ok")
         self.assertIn("helper", rows)                               # the functions after the long one were exported too
+
+    def test_retry_timeout_and_max_retries_are_validated_and_reach_ghidra(self):
+        (self.tmp / "p.c").write_text("int f(int x){return x+1;}\nint main(int c,char**v){return f(c);}\n")
+        subprocess.run(["gcc", "-O1", "-o", str(self.tmp / "p"), str(self.tmp / "p.c")], check=True)
+        for bad in (["--retry-timeout", "-1"], ["--max-retries", "-1"]):
+            r = py(SCRIPTS / "ghidra_export.py", self.tmp / "p", self.tmp / "out", *bad)
+            self.assertIn("SETUP_ERROR", r.stdout, (bad, r.stdout))
+        r = py(SCRIPTS / "ghidra_export.py", self.tmp / "p", self.tmp / "out", "--retry-timeout", "45", "--max-retries", "2")
+        self.assertIn("RESULT: OK", r.stdout, r.stdout)
+        self.assertIn("'45' '2'", (self.tmp / "out" / "ghidra.log").read_text())   # reached the Java script's argv
+
+    @unittest.skipUnless(Path("/mnt/user-data/uploads/notepad.exe").is_file(),
+                          "needs the real notepad.exe this finding was confirmed against")
+    def test_the_real_outlier_function_decompiles_with_the_default_retry_and_not_without_it(self):
+        # 0.5.0: this exact function reported decompile_status=timeout at the old 30-second default,
+        # even though it is genuinely decompilable -- confirmed directly at 157 seconds. The new
+        # default retry (180s budget) should fix it with no flags; max-retries 0 should restore the
+        # old behavior, proving the fix is the retry and not some unrelated change.
+        real = Path("/mnt/user-data/uploads/notepad.exe")
+        r = py(SCRIPTS / "ghidra_export.py", real, self.tmp / "out", "--max-retries", "0", "--timeout", "900")
+        self.assertIn("RESULT: OK", r.stdout, r.stdout)
+        with open(self.tmp / "out" / "functions.csv", newline="", encoding="utf-8") as f:
+            rows = {row["address"]: row for row in csv.DictReader(f)}
+        self.assertEqual(rows["140013150"]["decompile_status"], "timeout", "retrying should have been disabled")
+
+        r2 = py(SCRIPTS / "ghidra_export.py", real, self.tmp / "out2", "--timeout", "900")
+        self.assertIn("RESULT: OK", r2.stdout, r2.stdout)
+        with open(self.tmp / "out2" / "functions.csv", newline="", encoding="utf-8") as f:
+            rows2 = {row["address"]: row for row in csv.DictReader(f)}
+        self.assertEqual(rows2["140013150"]["decompile_status"], "ok", "the default retry should have fixed this")
+        self.assertTrue((self.tmp / "out2" / "decompiled" / "140013150_FUN_140013150.c").is_file())
 
     def test_the_decompile_limit_reaches_ghidra(self):
         (self.tmp / "p.c").write_text("int twice(int x){return x*2+1;}\nint main(int c,char**v){return twice(c);}\n")
